@@ -1,0 +1,2950 @@
+import { and, desc, eq, sql } from 'drizzle-orm';
+import { db } from './index.ts';
+import {
+  auditLogs,
+  customers,
+  expenses,
+  goodsReceipts,
+  incomes,
+  inventoryTransactions,
+  invoiceItems,
+  invoices,
+  orderItems,
+  orders,
+  organizations,
+  payments,
+  products,
+  purchaseOrderItems,
+  purchaseOrders,
+  purchaseReturns,
+  quotations,
+  supplierPayments,
+  suppliers,
+  warehouses,
+  warehouseStock,
+} from './schema.ts';
+import { AppSecurityError, sanitizeText, validatePositiveAmount } from '../lib/validation.ts';
+import { logSecurityEvent } from '../lib/securityLogger.ts';
+import { computeServerLineItems, fromCents, toCents } from './workflows.ts';
+
+function generatePhase3DocNumber(prefix: string): string {
+  const now = new Date();
+  const ymd =
+    now.getFullYear().toString() +
+    String(now.getMonth() + 1).padStart(2, '0') +
+    String(now.getDate()).padStart(2, '0');
+  const rand = Math.floor(1000 + Math.random() * 9000);
+  return `${prefix}-${ymd}-${rand}`;
+}
+
+// ============================================================================
+// MODULE 1: ADVANCED INVENTORY & MULTI-WAREHOUSE MANAGEMENT
+// ============================================================================
+
+export async function upsertProductWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  payload: Record<string, any>,
+  productId?: number
+) {
+  const name = sanitizeText(payload.name, 160);
+  if (name.length < 2) {
+    throw new AppSecurityError(
+      400,
+      'INVALID_PRODUCT_NAME',
+      'Product name must be at least 2 characters.'
+    );
+  }
+
+  const sku = sanitizeText(
+    payload.sku || `SKU-${Math.floor(10000 + Math.random() * 90000)}`,
+    64
+  ).toUpperCase();
+
+  const barcode = sanitizeText(payload.barcode, 80) || null;
+  const category = sanitizeText(payload.category || 'General', 80);
+  const description = sanitizeText(payload.description, 1000) || null;
+  const imageUrl = sanitizeText(payload.imageUrl, 500) || null;
+  const purchasePrice = validatePositiveAmount(
+    payload.purchasePrice ?? 0,
+    'Purchase price',
+    true
+  );
+  const unitPrice = validatePositiveAmount(payload.unitPrice ?? 0, 'Selling price', true);
+
+  const taxRateNum = Number(payload.taxRate ?? 0);
+  if (Number.isNaN(taxRateNum) || taxRateNum < 0 || taxRateNum > 100) {
+    throw new AppSecurityError(400, 'INVALID_TAX_RATE', 'Tax rate must be between 0 and 100.');
+  }
+  const taxRate = taxRateNum.toFixed(2);
+
+  const reorderLevel = Math.max(0, Math.floor(Number(payload.reorderLevel ?? 10) || 0));
+  const reservedQuantity = Math.max(0, Math.floor(Number(payload.reservedQuantity ?? 0) || 0));
+  const isArchived = Boolean(payload.isArchived);
+
+  return await db.transaction(async (tx) => {
+    const existingWithSku = await tx
+      .select()
+      .from(products)
+      .where(and(eq(products.organizationId, organizationId), eq(products.sku, sku)));
+
+    const conflict = existingWithSku.find((p) => p.id !== productId);
+    if (conflict) {
+      throw new AppSecurityError(
+        409,
+        'DUPLICATE_PRODUCT_SKU',
+        `A product with SKU '${sku}' (${conflict.name}) already exists in this workspace.`
+      );
+    }
+
+    if (productId) {
+      await tx.execute(
+        sql`SELECT id FROM products WHERE id = ${productId} AND organization_id = ${organizationId} FOR UPDATE`
+      );
+      const existingRows = await tx
+        .select()
+        .from(products)
+        .where(and(eq(products.id, productId), eq(products.organizationId, organizationId)));
+
+      if (existingRows.length === 0) {
+        logSecurityEvent({
+          event: 'CROSS_TENANT_ACCESS_DENIED',
+          actorEmail,
+          organizationId,
+          details: `Attempted to update product #${productId} outside organization #${organizationId}.`,
+        });
+        throw new AppSecurityError(404, 'PRODUCT_NOT_FOUND', 'Product not found in this organization.');
+      }
+
+      const existing = existingRows[0];
+      const nextReserved =
+        payload.reservedQuantity !== undefined ? reservedQuantity : existing.reservedQuantity;
+
+      const [updated] = await tx
+        .update(products)
+        .set({
+          sku,
+          barcode: payload.barcode !== undefined ? barcode : existing.barcode,
+          name,
+          category,
+          description: payload.description !== undefined ? description : existing.description,
+          imageUrl: payload.imageUrl !== undefined ? imageUrl : existing.imageUrl,
+          purchasePrice:
+            payload.purchasePrice !== undefined ? purchasePrice : existing.purchasePrice,
+          unitPrice,
+          taxRate: payload.taxRate !== undefined ? taxRate : existing.taxRate,
+          reservedQuantity: nextReserved,
+          reorderLevel: payload.reorderLevel !== undefined ? reorderLevel : existing.reorderLevel,
+          isArchived: payload.isArchived !== undefined ? isArchived : existing.isArchived,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(products.id, productId), eq(products.organizationId, organizationId)))
+        .returning();
+
+      await tx.insert(auditLogs).values({
+        organizationId,
+        actorUserId,
+        actorEmail,
+        action:
+          payload.isArchived === true
+            ? 'PRODUCT_ARCHIVED'
+            : payload.isArchived === false && existing.isArchived
+            ? 'PRODUCT_RESTORED'
+            : 'PRODUCT_UPDATED',
+        entityType: 'product',
+        entityId: String(productId),
+        metadataJson: JSON.stringify({
+          sku,
+          name,
+          purchasePrice: updated.purchasePrice,
+          unitPrice: updated.unitPrice,
+          isArchived: updated.isArchived,
+        }),
+      });
+
+      return updated;
+    } else {
+      const [orgRow] = await tx
+        .select({ allowNegativeStock: organizations.allowNegativeStock })
+        .from(organizations)
+        .where(eq(organizations.id, organizationId));
+
+      const initialStock = Math.floor(Number(payload.stockQuantity ?? 0));
+      if (Number.isNaN(initialStock) || (!orgRow?.allowNegativeStock && initialStock < 0)) {
+        throw new AppSecurityError(
+          400,
+          'INVALID_STOCK_QUANTITY',
+          'Initial stock quantity cannot be negative.'
+        );
+      }
+
+      const warehouseId =
+        payload.warehouseId !== undefined &&
+        payload.warehouseId !== null &&
+        payload.warehouseId !== ''
+          ? Number(payload.warehouseId)
+          : null;
+
+      if (warehouseId !== null) {
+        const whRows = await tx
+          .select()
+          .from(warehouses)
+          .where(and(eq(warehouses.id, warehouseId), eq(warehouses.organizationId, organizationId)));
+        if (whRows.length === 0) {
+          throw new AppSecurityError(
+            403,
+            'CROSS_TENANT_REFERENCE',
+            'Warehouse does not belong to this organization.'
+          );
+        }
+      }
+
+      const [created] = await tx
+        .insert(products)
+        .values({
+          organizationId,
+          sku,
+          barcode,
+          name,
+          category,
+          description,
+          imageUrl,
+          purchasePrice,
+          unitPrice,
+          taxRate,
+          stockQuantity: initialStock,
+          reservedQuantity,
+          reorderLevel,
+          isArchived: false,
+        })
+        .returning();
+
+      if (initialStock !== 0) {
+        await tx.insert(inventoryTransactions).values({
+          organizationId,
+          productId: created.id,
+          warehouseId,
+          type: initialStock > 0 ? 'in' : 'out',
+          quantity: Math.abs(initialStock),
+          unitCost: purchasePrice,
+          reason: 'Initial SKU Stock Opening Balance',
+          referenceType: 'initial_stock',
+          referenceId: String(created.id),
+          referenceNote: `Opening stock for ${sku}`,
+          actorEmail,
+        });
+
+        if (warehouseId !== null) {
+          await tx.insert(warehouseStock).values({
+            organizationId,
+            warehouseId,
+            productId: created.id,
+            quantity: initialStock,
+            reservedQuantity: 0,
+          });
+        }
+      }
+
+      await tx.insert(auditLogs).values({
+        organizationId,
+        actorUserId,
+        actorEmail,
+        action: 'PRODUCT_CREATED',
+        entityType: 'product',
+        entityId: String(created.id),
+        metadataJson: JSON.stringify({
+          sku,
+          name,
+          purchasePrice,
+          unitPrice,
+          stockQuantity: initialStock,
+        }),
+      });
+
+      return created;
+    }
+  });
+}
+
+export async function adjustProductStockWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  productId: number,
+  payload: Record<string, any>
+) {
+  const reason = sanitizeText(payload.reason, 300);
+  if (reason.length < 3) {
+    throw new AppSecurityError(
+      400,
+      'MANDATORY_REASON_REQUIRED',
+      'A mandatory reason (at least 3 characters) is required for every stock adjustment or movement.'
+    );
+  }
+
+  const rawType = sanitizeText(payload.type || 'adjustment', 32).toLowerCase();
+  if (!['in', 'out', 'adjustment', 'reserve', 'release_reserve'].includes(rawType)) {
+    throw new AppSecurityError(
+      400,
+      'INVALID_MOVEMENT_TYPE',
+      "Stock movement type must be 'in', 'out', 'adjustment', 'reserve', or 'release_reserve'."
+    );
+  }
+
+  const warehouseId =
+    payload.warehouseId !== undefined &&
+    payload.warehouseId !== null &&
+    payload.warehouseId !== ''
+      ? Number(payload.warehouseId)
+      : null;
+
+  return await db.transaction(async (tx) => {
+    // Lock product row to prevent concurrent stock race conditions
+    await tx.execute(
+      sql`SELECT id FROM products WHERE id = ${productId} AND organization_id = ${organizationId} FOR UPDATE`
+    );
+
+    const prodRows = await tx
+      .select()
+      .from(products)
+      .where(and(eq(products.id, productId), eq(products.organizationId, organizationId)));
+
+    if (prodRows.length === 0) {
+      logSecurityEvent({
+        event: 'CROSS_TENANT_ACCESS_DENIED',
+        actorEmail,
+        organizationId,
+        details: `Blocked stock adjustment on product #${productId} outside organization #${organizationId}.`,
+      });
+      throw new AppSecurityError(404, 'PRODUCT_NOT_FOUND', 'Product not found in this organization.');
+    }
+
+    const prod = prodRows[0];
+
+    const [orgRow] = await tx
+      .select({ allowNegativeStock: organizations.allowNegativeStock })
+      .from(organizations)
+      .where(eq(organizations.id, organizationId));
+    const allowNegativeStock = Boolean(orgRow?.allowNegativeStock);
+
+    if (warehouseId !== null) {
+      const whRows = await tx
+        .select()
+        .from(warehouses)
+        .where(and(eq(warehouses.id, warehouseId), eq(warehouses.organizationId, organizationId)));
+      if (whRows.length === 0) {
+        throw new AppSecurityError(
+          403,
+          'CROSS_TENANT_REFERENCE',
+          'Warehouse does not belong to this organization.'
+        );
+      }
+    }
+
+    // Handle reservation changes if requested
+    if (rawType === 'reserve' || rawType === 'release_reserve') {
+      const qty = Math.floor(Number(payload.quantity ?? 0));
+      if (Number.isNaN(qty) || qty <= 0) {
+        throw new AppSecurityError(400, 'INVALID_QUANTITY', 'Quantity must be a positive integer.');
+      }
+
+      const nextReserved =
+        rawType === 'reserve'
+          ? prod.reservedQuantity + qty
+          : Math.max(0, prod.reservedQuantity - qty);
+
+      if (rawType === 'reserve' && !allowNegativeStock && prod.stockQuantity - nextReserved < 0) {
+        throw new AppSecurityError(
+          400,
+          'INSUFFICIENT_AVAILABLE_STOCK',
+          `Cannot reserve ${qty} units of '${prod.name}'; only ${prod.stockQuantity - prod.reservedQuantity} available.`
+        );
+      }
+
+      const [updatedProd] = await tx
+        .update(products)
+        .set({
+          reservedQuantity: nextReserved,
+          updatedAt: new Date(),
+        })
+        .where(eq(products.id, prod.id))
+        .returning();
+
+      const [txRecord] = await tx
+        .insert(inventoryTransactions)
+        .values({
+          organizationId,
+          productId: prod.id,
+          warehouseId,
+          type: rawType,
+          quantity: qty,
+          unitCost: prod.purchasePrice || '0.00',
+          reason,
+          referenceType: 'stock_reservation',
+          referenceId: String(prod.id),
+          referenceNote: sanitizeText(payload.referenceNote || reason, 300),
+          actorEmail,
+        })
+        .returning();
+
+      return { product: updatedProd, transaction: txRecord };
+    }
+
+    // Standard stock-in, stock-out, or delta/target adjustment
+    let delta = 0;
+    if (rawType === 'in') {
+      const qty = Math.floor(Number(payload.quantity ?? 0));
+      if (Number.isNaN(qty) || qty <= 0) {
+        throw new AppSecurityError(
+          400,
+          'INVALID_QUANTITY',
+          'Stock-in quantity must be a positive whole number.'
+        );
+      }
+      delta = qty;
+    } else if (rawType === 'out') {
+      const qty = Math.floor(Number(payload.quantity ?? 0));
+      if (Number.isNaN(qty) || qty <= 0) {
+        throw new AppSecurityError(
+          400,
+          'INVALID_QUANTITY',
+          'Stock-out quantity must be a positive whole number.'
+        );
+      }
+      delta = -qty;
+    } else {
+      // 'adjustment': supports either quantityDelta (signed integer) or newStockQuantity
+      if (payload.newStockQuantity !== undefined && payload.newStockQuantity !== null) {
+        const target = Math.floor(Number(payload.newStockQuantity));
+        if (Number.isNaN(target)) {
+          throw new AppSecurityError(400, 'INVALID_QUANTITY', 'Invalid target stock quantity.');
+        }
+        delta = target - prod.stockQuantity;
+      } else {
+        const rawDelta = Math.floor(Number(payload.quantityDelta ?? payload.quantity ?? 0));
+        if (Number.isNaN(rawDelta) || rawDelta === 0) {
+          throw new AppSecurityError(
+            400,
+            'INVALID_QUANTITY',
+            'Stock adjustment quantity delta must be a non-zero whole number.'
+          );
+        }
+        delta = rawDelta;
+      }
+    }
+
+    if (delta === 0) {
+      throw new AppSecurityError(
+        400,
+        'ZERO_STOCK_MOVEMENT',
+        'Stock adjustment results in zero net change.'
+      );
+    }
+
+    const nextStock = prod.stockQuantity + delta;
+    const nextAvailable = nextStock - (prod.reservedQuantity || 0);
+
+    if (!allowNegativeStock && (nextStock < 0 || nextAvailable < 0)) {
+      throw new AppSecurityError(
+        400,
+        'NEGATIVE_STOCK_FORBIDDEN',
+        `Stock movement would result in negative available stock (${nextAvailable}) for '${prod.name}' (${prod.sku}). Current stock: ${prod.stockQuantity}, reserved: ${prod.reservedQuantity}.`
+      );
+    }
+
+    const unitCost =
+      payload.unitCost !== undefined && payload.unitCost !== null && payload.unitCost !== ''
+        ? validatePositiveAmount(payload.unitCost, 'Unit cost', true)
+        : prod.purchasePrice || '0.00';
+
+    // Update weighted average cost if stock-in with a positive unit cost
+    let nextPurchasePrice = prod.purchasePrice || '0.00';
+    if (delta > 0 && toCents(unitCost) > 0) {
+      const existingQty = Math.max(0, prod.stockQuantity);
+      const existingCostCents = toCents(prod.purchasePrice);
+      const incomingCostCents = toCents(unitCost);
+      const totalNewQty = existingQty + delta;
+      if (totalNewQty > 0) {
+        const weightedCents = Math.round(
+          (existingQty * existingCostCents + delta * incomingCostCents) / totalNewQty
+        );
+        nextPurchasePrice = fromCents(weightedCents);
+      }
+    }
+
+    // If warehouseId is provided, update warehouse_stock
+    if (warehouseId !== null) {
+      const existingWhStock = await tx
+        .select()
+        .from(warehouseStock)
+        .where(
+          and(
+            eq(warehouseStock.organizationId, organizationId),
+            eq(warehouseStock.warehouseId, warehouseId),
+            eq(warehouseStock.productId, prod.id)
+          )
+        );
+
+      const currentWhQty = existingWhStock[0]?.quantity ?? 0;
+      const nextWhQty = currentWhQty + delta;
+      if (!allowNegativeStock && nextWhQty < 0) {
+        throw new AppSecurityError(
+          400,
+          'NEGATIVE_WAREHOUSE_STOCK',
+          `Insufficient stock in selected warehouse (current: ${currentWhQty}, change: ${delta}).`
+        );
+      }
+
+      if (existingWhStock.length > 0) {
+        await tx
+          .update(warehouseStock)
+          .set({ quantity: nextWhQty, updatedAt: new Date() })
+          .where(eq(warehouseStock.id, existingWhStock[0].id));
+      } else {
+        await tx.insert(warehouseStock).values({
+          organizationId,
+          warehouseId,
+          productId: prod.id,
+          quantity: nextWhQty,
+          reservedQuantity: 0,
+        });
+      }
+    }
+
+    const [updatedProduct] = await tx
+      .update(products)
+      .set({
+        stockQuantity: nextStock,
+        purchasePrice: nextPurchasePrice,
+        updatedAt: new Date(),
+      })
+      .where(eq(products.id, prod.id))
+      .returning();
+
+    const movementType =
+      rawType === 'adjustment' ? 'adjustment' : delta > 0 ? 'in' : 'out';
+
+    const [txRecord] = await tx
+      .insert(inventoryTransactions)
+      .values({
+        organizationId,
+        productId: prod.id,
+        warehouseId,
+        type: movementType,
+        quantity: Math.abs(delta),
+        unitCost,
+        reason,
+        referenceType: 'manual_adjustment',
+        referenceId: String(prod.id),
+        referenceNote: sanitizeText(
+          payload.referenceNote || `${movementType.toUpperCase()} (${delta > 0 ? `+${delta}` : delta}): ${reason}`,
+          300
+        ),
+        actorEmail,
+      })
+      .returning();
+
+    await tx.insert(auditLogs).values({
+      organizationId,
+      actorUserId,
+      actorEmail,
+      action: 'INVENTORY_STOCK_ADJUSTED',
+      entityType: 'product',
+      entityId: String(prod.id),
+      metadataJson: JSON.stringify({
+        sku: prod.sku,
+        previousStock: prod.stockQuantity,
+        delta,
+        newStock: nextStock,
+        reason,
+        warehouseId,
+      }),
+    });
+
+    return {
+      product: updatedProduct,
+      transaction: txRecord,
+    };
+  });
+}
+
+export async function importProductsCsvWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  rows: Array<Record<string, any>>
+) {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new AppSecurityError(400, 'EMPTY_IMPORT', 'No product rows provided for CSV import.');
+  }
+  if (rows.length > 500) {
+    throw new AppSecurityError(400, 'IMPORT_LIMIT_EXCEEDED', 'Maximum 500 products per CSV import.');
+  }
+
+  return await db.transaction(async (tx) => {
+    const existing = await tx
+      .select({ sku: products.sku })
+      .from(products)
+      .where(eq(products.organizationId, organizationId));
+
+    const seenSkus = new Set(existing.map((p) => p.sku.toUpperCase()));
+    const imported: any[] = [];
+    const skippedDuplicates: string[] = [];
+    const validationErrors: string[] = [];
+
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const name = sanitizeText(r.name, 160);
+      const sku = sanitizeText(
+        r.sku || `SKU-${Math.floor(10000 + Math.random() * 90000)}`,
+        64
+      ).toUpperCase();
+
+      if (name.length < 2 || !sku) {
+        validationErrors.push(`Row ${i + 1}: Invalid product name or SKU.`);
+        continue;
+      }
+
+      if (seenSkus.has(sku)) {
+        skippedDuplicates.push(sku);
+        continue;
+      }
+
+      const stockQuantity = Math.max(0, Math.floor(Number(r.stockQuantity ?? 0) || 0));
+      const reorderLevel = Math.max(0, Math.floor(Number(r.reorderLevel ?? 10) || 0));
+      const purchasePrice = validatePositiveAmount(r.purchasePrice ?? 0, 'Purchase price', true);
+      const unitPrice = validatePositiveAmount(r.unitPrice ?? 0, 'Selling price', true);
+      const taxRateNum = Math.min(100, Math.max(0, Number(r.taxRate ?? 0) || 0));
+
+      seenSkus.add(sku);
+      const [created] = await tx
+        .insert(products)
+        .values({
+          organizationId,
+          sku,
+          barcode: sanitizeText(r.barcode, 80) || null,
+          name,
+          category: sanitizeText(r.category || 'General', 80),
+          description: sanitizeText(r.description, 500) || null,
+          purchasePrice,
+          unitPrice,
+          taxRate: taxRateNum.toFixed(2),
+          stockQuantity,
+          reservedQuantity: 0,
+          reorderLevel,
+          isArchived: false,
+        })
+        .returning();
+
+      if (stockQuantity > 0) {
+        await tx.insert(inventoryTransactions).values({
+          organizationId,
+          productId: created.id,
+          type: 'in',
+          quantity: stockQuantity,
+          unitCost: purchasePrice,
+          reason: 'CSV Batch Import Opening Stock',
+          referenceType: 'csv_import',
+          referenceId: String(created.id),
+          referenceNote: `CSV Import (${sku})`,
+          actorEmail,
+        });
+      }
+
+      imported.push(created);
+    }
+
+    if (imported.length > 0) {
+      await tx.insert(auditLogs).values({
+        organizationId,
+        actorUserId,
+        actorEmail,
+        action: 'PRODUCTS_CSV_IMPORTED',
+        entityType: 'product',
+        entityId: `batch-${imported.length}`,
+        metadataJson: JSON.stringify({
+          importedCount: imported.length,
+          skippedDuplicatesCount: skippedDuplicates.length,
+        }),
+      });
+    }
+
+    return {
+      importedCount: imported.length,
+      skippedDuplicates,
+      validationErrors,
+      products: imported,
+    };
+  });
+}
+
+export async function upsertWarehouseWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  payload: Record<string, any>,
+  warehouseId?: number
+) {
+  const name = sanitizeText(payload.name, 140);
+  const location = sanitizeText(payload.location, 250);
+  if (name.length < 2 || location.length < 2) {
+    throw new AppSecurityError(
+      400,
+      'INVALID_WAREHOUSE',
+      'Warehouse name and location are required.'
+    );
+  }
+
+  const code = sanitizeText(
+    payload.code || `WH-${Math.floor(100 + Math.random() * 900)}`,
+    40
+  ).toUpperCase();
+  const managerName = sanitizeText(payload.managerName, 120) || null;
+  const isDefault = Boolean(payload.isDefault);
+  const status = ['active', 'inactive'].includes(payload.status) ? payload.status : 'active';
+
+  return await db.transaction(async (tx) => {
+    if (isDefault) {
+      await tx
+        .update(warehouses)
+        .set({ isDefault: false })
+        .where(eq(warehouses.organizationId, organizationId));
+    }
+
+    if (warehouseId) {
+      const existing = await tx
+        .select()
+        .from(warehouses)
+        .where(and(eq(warehouses.id, warehouseId), eq(warehouses.organizationId, organizationId)));
+      if (existing.length === 0) {
+        throw new AppSecurityError(404, 'WAREHOUSE_NOT_FOUND', 'Warehouse not found.');
+      }
+
+      const [updated] = await tx
+        .update(warehouses)
+        .set({
+          code,
+          name,
+          location,
+          managerName,
+          isDefault,
+          status,
+        })
+        .where(eq(warehouses.id, warehouseId))
+        .returning();
+
+      return updated;
+    } else {
+      const [created] = await tx
+        .insert(warehouses)
+        .values({
+          organizationId,
+          code,
+          name,
+          location,
+          managerName,
+          isDefault,
+          status,
+        })
+        .returning();
+
+      await tx.insert(auditLogs).values({
+        organizationId,
+        actorUserId,
+        actorEmail,
+        action: 'WAREHOUSE_CREATED',
+        entityType: 'warehouse',
+        entityId: String(created.id),
+        metadataJson: JSON.stringify({ code, name, location }),
+      });
+
+      return created;
+    }
+  });
+}
+
+export async function transferWarehouseStockWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  payload: Record<string, any>
+) {
+  const productId = Number(payload.productId);
+  const fromWarehouseId = Number(payload.fromWarehouseId);
+  const toWarehouseId = Number(payload.toWarehouseId);
+  const quantity = Math.floor(Number(payload.quantity ?? 0));
+  const reason = sanitizeText(payload.reason || 'Inter-warehouse stock transfer', 300);
+
+  if (!productId || !fromWarehouseId || !toWarehouseId) {
+    throw new AppSecurityError(
+      400,
+      'INVALID_TRANSFER_PARAMS',
+      'Product, source warehouse, and destination warehouse are required.'
+    );
+  }
+  if (fromWarehouseId === toWarehouseId) {
+    throw new AppSecurityError(
+      400,
+      'SAME_WAREHOUSE_TRANSFER',
+      'Source and destination warehouses must be different.'
+    );
+  }
+  if (Number.isNaN(quantity) || quantity <= 0) {
+    throw new AppSecurityError(
+      400,
+      'INVALID_TRANSFER_QUANTITY',
+      'Transfer quantity must be a positive whole number.'
+    );
+  }
+
+  return await db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT id FROM products WHERE id = ${productId} AND organization_id = ${organizationId} FOR UPDATE`
+    );
+
+    const [prod] = await tx
+      .select()
+      .from(products)
+      .where(and(eq(products.id, productId), eq(products.organizationId, organizationId)));
+    if (!prod) {
+      throw new AppSecurityError(404, 'PRODUCT_NOT_FOUND', 'Product not found in this organization.');
+    }
+
+    const whRows = await tx
+      .select()
+      .from(warehouses)
+      .where(eq(warehouses.organizationId, organizationId));
+
+    const fromWh = whRows.find((w) => w.id === fromWarehouseId);
+    const toWh = whRows.find((w) => w.id === toWarehouseId);
+
+    if (!fromWh || !toWh) {
+      logSecurityEvent({
+        event: 'CROSS_TENANT_REFERENCE_BLOCKED',
+        actorEmail,
+        organizationId,
+        details: `Blocked warehouse transfer between #${fromWarehouseId} and #${toWarehouseId} outside organization #${organizationId}.`,
+      });
+      throw new AppSecurityError(
+        403,
+        'CROSS_TENANT_REFERENCE',
+        'Both source and destination warehouses must belong to this organization.'
+      );
+    }
+
+    const [orgRow] = await tx
+      .select({ allowNegativeStock: organizations.allowNegativeStock })
+      .from(organizations)
+      .where(eq(organizations.id, organizationId));
+    const allowNegativeStock = Boolean(orgRow?.allowNegativeStock);
+
+    const sourceStockRows = await tx
+      .select()
+      .from(warehouseStock)
+      .where(
+        and(
+          eq(warehouseStock.organizationId, organizationId),
+          eq(warehouseStock.warehouseId, fromWarehouseId),
+          eq(warehouseStock.productId, productId)
+        )
+      );
+
+    const sourceQty = sourceStockRows[0]?.quantity ?? 0;
+    if (!allowNegativeStock && sourceQty < quantity) {
+      throw new AppSecurityError(
+        400,
+        'INSUFFICIENT_WAREHOUSE_STOCK',
+        `Insufficient stock in '${fromWh.name}' (${fromWh.code}): available ${sourceQty}, requested transfer ${quantity}.`
+      );
+    }
+
+    if (sourceStockRows.length > 0) {
+      await tx
+        .update(warehouseStock)
+        .set({ quantity: sourceQty - quantity, updatedAt: new Date() })
+        .where(eq(warehouseStock.id, sourceStockRows[0].id));
+    } else {
+      await tx.insert(warehouseStock).values({
+        organizationId,
+        warehouseId: fromWarehouseId,
+        productId,
+        quantity: -quantity,
+        reservedQuantity: 0,
+      });
+    }
+
+    const destStockRows = await tx
+      .select()
+      .from(warehouseStock)
+      .where(
+        and(
+          eq(warehouseStock.organizationId, organizationId),
+          eq(warehouseStock.warehouseId, toWarehouseId),
+          eq(warehouseStock.productId, productId)
+        )
+      );
+
+    if (destStockRows.length > 0) {
+      await tx
+        .update(warehouseStock)
+        .set({ quantity: destStockRows[0].quantity + quantity, updatedAt: new Date() })
+        .where(eq(warehouseStock.id, destStockRows[0].id));
+    } else {
+      await tx.insert(warehouseStock).values({
+        organizationId,
+        warehouseId: toWarehouseId,
+        productId,
+        quantity,
+        reservedQuantity: 0,
+      });
+    }
+
+    const [txRecord] = await tx
+      .insert(inventoryTransactions)
+      .values({
+        organizationId,
+        productId,
+        warehouseId: fromWarehouseId,
+        toWarehouseId,
+        type: 'transfer',
+        quantity,
+        unitCost: prod.purchasePrice || '0.00',
+        reason,
+        referenceType: 'warehouse_transfer',
+        referenceId: `${fromWarehouseId}->${toWarehouseId}`,
+        referenceNote: `Transfer ${quantity} units of ${prod.sku} from ${fromWh.code} to ${toWh.code}: ${reason}`,
+        actorEmail,
+      })
+      .returning();
+
+    await tx.insert(auditLogs).values({
+      organizationId,
+      actorUserId,
+      actorEmail,
+      action: 'WAREHOUSE_STOCK_TRANSFERRED',
+      entityType: 'warehouse_transfer',
+      entityId: String(txRecord.id),
+      metadataJson: JSON.stringify({
+        productId,
+        sku: prod.sku,
+        fromWarehouse: fromWh.code,
+        toWarehouse: toWh.code,
+        quantity,
+        reason,
+      }),
+    });
+
+    return {
+      transaction: txRecord,
+      fromWarehouse: fromWh,
+      toWarehouse: toWh,
+    };
+  });
+}
+
+// ============================================================================
+// MODULE 2: SUPPLIERS & PURCHASE MANAGEMENT (PO, GRN, RETURNS, PAYMENTS)
+// ============================================================================
+
+export async function upsertSupplierWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  payload: Record<string, any>,
+  supplierId?: number
+) {
+  const name = sanitizeText(payload.name, 140);
+  if (name.length < 2) {
+    throw new AppSecurityError(
+      400,
+      'INVALID_SUPPLIER_NAME',
+      'Supplier name must be at least 2 characters.'
+    );
+  }
+
+  const supplierCode = sanitizeText(
+    payload.supplierCode || `SUP-${Math.floor(1000 + Math.random() * 9000)}`,
+    40
+  ).toUpperCase();
+  const contactPerson = sanitizeText(payload.contactPerson, 120) || null;
+  const email = sanitizeText(payload.email, 160).toLowerCase() || null;
+  const phone = sanitizeText(payload.phone, 40) || null;
+  const company = sanitizeText(payload.company || name, 140) || null;
+  const taxId = sanitizeText(payload.taxId, 64) || null;
+  const address = sanitizeText(payload.address, 400) || null;
+  const notes = sanitizeText(payload.notes, 1000) || null;
+  const status = ['active', 'inactive', 'archived'].includes(payload.status)
+    ? payload.status
+    : 'active';
+
+  return await db.transaction(async (tx) => {
+    if (supplierId) {
+      const existing = await tx
+        .select()
+        .from(suppliers)
+        .where(and(eq(suppliers.id, supplierId), eq(suppliers.organizationId, organizationId)));
+      if (existing.length === 0) {
+        throw new AppSecurityError(404, 'SUPPLIER_NOT_FOUND', 'Supplier not found in this organization.');
+      }
+
+      const [updated] = await tx
+        .update(suppliers)
+        .set({
+          name,
+          contactPerson,
+          email,
+          phone,
+          company,
+          taxId,
+          address,
+          notes,
+          status,
+          updatedAt: new Date(),
+        })
+        .where(eq(suppliers.id, supplierId))
+        .returning();
+
+      await tx.insert(auditLogs).values({
+        organizationId,
+        actorUserId,
+        actorEmail,
+        action: 'SUPPLIER_UPDATED',
+        entityType: 'supplier',
+        entityId: String(supplierId),
+        metadataJson: JSON.stringify({ supplierCode: updated.supplierCode, name, status }),
+      });
+
+      return updated;
+    } else {
+      const [created] = await tx
+        .insert(suppliers)
+        .values({
+          organizationId,
+          supplierCode,
+          name,
+          contactPerson,
+          email,
+          phone,
+          company,
+          taxId,
+          address,
+          notes,
+          status,
+          outstandingBalance: validatePositiveAmount(
+            payload.outstandingBalance ?? 0,
+            'Opening balance',
+            true
+          ),
+          totalPurchased: '0.00',
+        })
+        .returning();
+
+      await tx.insert(auditLogs).values({
+        organizationId,
+        actorUserId,
+        actorEmail,
+        action: 'SUPPLIER_CREATED',
+        entityType: 'supplier',
+        entityId: String(created.id),
+        metadataJson: JSON.stringify({ supplierCode, name, company, taxId }),
+      });
+
+      return created;
+    }
+  });
+}
+
+export async function getSupplierProfileWorkflow(organizationId: number, supplierId: number) {
+  const supRows = await db
+    .select()
+    .from(suppliers)
+    .where(and(eq(suppliers.id, supplierId), eq(suppliers.organizationId, organizationId)));
+
+  if (supRows.length === 0) {
+    throw new AppSecurityError(404, 'SUPPLIER_NOT_FOUND', 'Supplier not found in this organization.');
+  }
+
+  const [pos, grns, returns, paymentsList, linkedExpenses] = await Promise.all([
+    db
+      .select()
+      .from(purchaseOrders)
+      .where(
+        and(
+          eq(purchaseOrders.organizationId, organizationId),
+          eq(purchaseOrders.supplierId, supplierId)
+        )
+      )
+      .orderBy(desc(purchaseOrders.createdAt)),
+    db
+      .select()
+      .from(goodsReceipts)
+      .where(
+        and(
+          eq(goodsReceipts.organizationId, organizationId),
+          eq(goodsReceipts.supplierId, supplierId)
+        )
+      )
+      .orderBy(desc(goodsReceipts.receivedAt)),
+    db
+      .select()
+      .from(purchaseReturns)
+      .where(
+        and(
+          eq(purchaseReturns.organizationId, organizationId),
+          eq(purchaseReturns.supplierId, supplierId)
+        )
+      )
+      .orderBy(desc(purchaseReturns.createdAt)),
+    db
+      .select()
+      .from(supplierPayments)
+      .where(
+        and(
+          eq(supplierPayments.organizationId, organizationId),
+          eq(supplierPayments.supplierId, supplierId)
+        )
+      )
+      .orderBy(desc(supplierPayments.paidAt)),
+    db
+      .select()
+      .from(expenses)
+      .where(and(eq(expenses.organizationId, organizationId), eq(expenses.supplierId, supplierId)))
+      .orderBy(desc(expenses.incurredAt)),
+  ]);
+
+  return {
+    supplier: supRows[0],
+    purchaseOrders: pos,
+    goodsReceipts: grns,
+    purchaseReturns: returns,
+    supplierPayments: paymentsList,
+    expenses: linkedExpenses,
+  };
+}
+
+export async function createPurchaseOrderWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  payload: Record<string, any>
+) {
+  const supplierId = Number(payload.supplierId);
+  if (!supplierId || Number.isNaN(supplierId) || supplierId <= 0) {
+    throw new AppSecurityError(400, 'INVALID_SUPPLIER', 'A valid supplier is required for Purchase Orders.');
+  }
+
+  const warehouseId =
+    payload.warehouseId !== undefined &&
+    payload.warehouseId !== null &&
+    payload.warehouseId !== ''
+      ? Number(payload.warehouseId)
+      : null;
+
+  const status = ['draft', 'submitted'].includes(payload.status) ? payload.status : 'submitted';
+
+  const rawItems = Array.isArray(payload.items)
+    ? payload.items.map((item: any) => ({
+        productId: item.productId,
+        sku: item.sku,
+        productName: item.productName || item.description,
+        description: item.productName || item.description,
+        quantity: Number(item.orderedQuantity ?? item.quantity ?? 1),
+        unitPrice: item.unitCost ?? item.unitPrice ?? 0,
+        discountAmount: item.discountAmount ?? 0,
+        taxRate: item.taxRate ?? payload.taxRate ?? 0,
+      }))
+    : [];
+
+  const computed = computeServerLineItems(rawItems, Number(payload.taxRate ?? 0));
+
+  return await db.transaction(async (tx) => {
+    const supRows = await tx
+      .select()
+      .from(suppliers)
+      .where(and(eq(suppliers.id, supplierId), eq(suppliers.organizationId, organizationId)));
+
+    if (supRows.length === 0) {
+      logSecurityEvent({
+        event: 'CROSS_TENANT_REFERENCE_BLOCKED',
+        actorEmail,
+        organizationId,
+        details: `Blocked PO creation referencing supplier #${supplierId} outside organization #${organizationId}.`,
+      });
+      throw new AppSecurityError(
+        403,
+        'CROSS_TENANT_REFERENCE',
+        'Supplier does not belong to this organization.'
+      );
+    }
+    const supplier = supRows[0];
+
+    if (warehouseId !== null) {
+      const whRows = await tx
+        .select()
+        .from(warehouses)
+        .where(and(eq(warehouses.id, warehouseId), eq(warehouses.organizationId, organizationId)));
+      if (whRows.length === 0) {
+        throw new AppSecurityError(
+          403,
+          'CROSS_TENANT_REFERENCE',
+          'Warehouse does not belong to this organization.'
+        );
+      }
+    }
+
+    for (const item of computed.items) {
+      if (item.productId !== null) {
+        const prodRows = await tx
+          .select()
+          .from(products)
+          .where(
+            and(eq(products.id, item.productId), eq(products.organizationId, organizationId))
+          );
+        if (prodRows.length === 0) {
+          throw new AppSecurityError(
+            403,
+            'CROSS_TENANT_REFERENCE',
+            `Product #${item.productId} does not belong to this organization.`
+          );
+        }
+        if (!item.sku) item.sku = prodRows[0].sku;
+      }
+    }
+
+    const poNumber = sanitizeText(payload.poNumber || generatePhase3DocNumber('PO'), 64);
+    const auditHistory = [
+      {
+        timestamp: new Date().toISOString(),
+        actorEmail,
+        status,
+        note: `Purchase Order created (${status.toUpperCase()}) — stock will update upon Goods Receipt (GRN).`,
+      },
+    ];
+
+    const [createdPo] = await tx
+      .insert(purchaseOrders)
+      .values({
+        organizationId,
+        supplierId: supplier.id,
+        warehouseId,
+        poNumber,
+        supplierName: supplier.name,
+        supplierInvoiceNumber: sanitizeText(payload.supplierInvoiceNumber, 80) || null,
+        status,
+        expectedDate: sanitizeText(payload.expectedDate, 32) || null,
+        subtotalAmount: computed.subtotalAmount,
+        discountAmount: computed.discountAmount,
+        taxRate: computed.taxRate,
+        taxAmount: computed.taxAmount,
+        totalAmount: computed.totalAmount,
+        amountPaid: '0.00',
+        balanceDue: computed.totalAmount,
+        notes: sanitizeText(payload.notes, 1000) || null,
+        auditHistoryJson: JSON.stringify(auditHistory),
+      })
+      .returning();
+
+    const createdItems = [];
+    for (const item of computed.items) {
+      const [poItem] = await tx
+        .insert(purchaseOrderItems)
+        .values({
+          organizationId,
+          purchaseOrderId: createdPo.id,
+          productId: item.productId,
+          sku: item.sku,
+          productName: item.nameOrDescription,
+          orderedQuantity: item.quantity,
+          receivedQuantity: 0,
+          returnedQuantity: 0,
+          unitCost: item.unitPrice,
+          discountAmount: item.discountAmount,
+          taxRate: item.taxRate,
+          taxAmount: item.taxAmount,
+          lineTotal: item.lineTotal,
+        })
+        .returning();
+      createdItems.push(poItem);
+    }
+
+    await tx.insert(auditLogs).values({
+      organizationId,
+      actorUserId,
+      actorEmail,
+      action: 'PURCHASE_ORDER_CREATED',
+      entityType: 'purchase_order',
+      entityId: String(createdPo.id),
+      metadataJson: JSON.stringify({
+        poNumber,
+        supplierName: supplier.name,
+        totalAmount: computed.totalAmount,
+        status,
+      }),
+    });
+
+    return {
+      purchaseOrder: createdPo,
+      items: createdItems,
+    };
+  });
+}
+
+export async function updatePurchaseOrderStatusWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  poId: number,
+  status: string,
+  note?: string
+) {
+  if (!['draft', 'submitted', 'cancelled'].includes(status)) {
+    throw new AppSecurityError(
+      400,
+      'INVALID_PO_STATUS',
+      "Use Goods Receipt (GRN) to transition Purchase Orders to 'partially_received' or 'received'."
+    );
+  }
+
+  return await db.transaction(async (tx) => {
+    const poRows = await tx
+      .select()
+      .from(purchaseOrders)
+      .where(and(eq(purchaseOrders.id, poId), eq(purchaseOrders.organizationId, organizationId)));
+
+    if (poRows.length === 0) {
+      throw new AppSecurityError(404, 'PO_NOT_FOUND', 'Purchase Order not found in this organization.');
+    }
+
+    const po = poRows[0];
+    if (
+      status === 'cancelled' &&
+      (po.status === 'partially_received' || po.status === 'received')
+    ) {
+      throw new AppSecurityError(
+        400,
+        'CANNOT_CANCEL_RECEIVED_PO',
+        'Cannot cancel a Purchase Order that already has received goods. Record a Purchase Return instead.'
+      );
+    }
+
+    let history: any[] = [];
+    try {
+      history = JSON.parse(po.auditHistoryJson || '[]');
+    } catch {
+      history = [];
+    }
+    history.unshift({
+      timestamp: new Date().toISOString(),
+      actorEmail,
+      status,
+      note: sanitizeText(note || `PO status updated from ${po.status} to ${status}`, 300),
+    });
+
+    const [updated] = await tx
+      .update(purchaseOrders)
+      .set({
+        status,
+        ...(status === 'cancelled' ? { balanceDue: '0.00' } : {}),
+        auditHistoryJson: JSON.stringify(history),
+        updatedAt: new Date(),
+      })
+      .where(eq(purchaseOrders.id, poId))
+      .returning();
+
+    await tx.insert(auditLogs).values({
+      organizationId,
+      actorUserId,
+      actorEmail,
+      action: 'PURCHASE_ORDER_STATUS_UPDATED',
+      entityType: 'purchase_order',
+      entityId: String(poId),
+      metadataJson: JSON.stringify({ poNumber: po.poNumber, status }),
+    });
+
+    return updated;
+  });
+}
+
+export async function receivePurchaseOrderGoodsWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  poId: number,
+  payload: Record<string, any>
+) {
+  return await db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT id FROM purchase_orders WHERE id = ${poId} AND organization_id = ${organizationId} FOR UPDATE`
+    );
+
+    const poRows = await tx
+      .select()
+      .from(purchaseOrders)
+      .where(and(eq(purchaseOrders.id, poId), eq(purchaseOrders.organizationId, organizationId)));
+
+    if (poRows.length === 0) {
+      throw new AppSecurityError(404, 'PO_NOT_FOUND', 'Purchase Order not found in this organization.');
+    }
+
+    const po = poRows[0];
+    if (po.status === 'cancelled') {
+      throw new AppSecurityError(
+        400,
+        'PO_CANCELLED',
+        'Cannot receive goods against a cancelled Purchase Order.'
+      );
+    }
+    if (po.status === 'received') {
+      throw new AppSecurityError(
+        409,
+        'PO_ALREADY_FULLY_RECEIVED',
+        `Purchase Order ${po.poNumber} has already been received in full.`
+      );
+    }
+
+    const poItems = await tx
+      .select()
+      .from(purchaseOrderItems)
+      .where(
+        and(
+          eq(purchaseOrderItems.purchaseOrderId, poId),
+          eq(purchaseOrderItems.organizationId, organizationId)
+        )
+      );
+
+    if (poItems.length === 0) {
+      throw new AppSecurityError(400, 'EMPTY_PO_ITEMS', 'Purchase order has no line items.');
+    }
+
+    const warehouseId =
+      payload.warehouseId !== undefined &&
+      payload.warehouseId !== null &&
+      payload.warehouseId !== ''
+        ? Number(payload.warehouseId)
+        : po.warehouseId;
+
+    if (warehouseId !== null) {
+      const whRows = await tx
+        .select()
+        .from(warehouses)
+        .where(and(eq(warehouses.id, warehouseId), eq(warehouses.organizationId, organizationId)));
+      if (whRows.length === 0) {
+        throw new AppSecurityError(
+          403,
+          'CROSS_TENANT_REFERENCE',
+          'Warehouse does not belong to this organization.'
+        );
+      }
+    }
+
+    // If payload.items is omitted or empty, receive all remaining quantities on the PO
+    const requestedReceipts: Array<{ poItemId?: number; productId?: number; quantity: number }> =
+      Array.isArray(payload.items) && payload.items.length > 0
+        ? payload.items.map((r: any) => ({
+            poItemId: r.poItemId ? Number(r.poItemId) : undefined,
+            productId: r.productId ? Number(r.productId) : undefined,
+            quantity: Math.floor(Number(r.receivedQuantity ?? r.quantity ?? 0)),
+          }))
+        : poItems
+            .map((item) => ({
+              poItemId: item.id,
+              productId: item.productId ?? undefined,
+              quantity: Math.max(0, item.orderedQuantity - item.receivedQuantity),
+            }))
+            .filter((r) => r.quantity > 0);
+
+    const activeReceipts = requestedReceipts.filter((r) => r.quantity > 0);
+    if (activeReceipts.length === 0) {
+      throw new AppSecurityError(
+        400,
+        'NO_GOODS_TO_RECEIVE',
+        'Specify at least one line item with a positive received quantity.'
+      );
+    }
+
+    const grnNumber = sanitizeText(payload.grnNumber || generatePhase3DocNumber('GRN'), 64);
+    const grnLinesSummary: any[] = [];
+    let grnTotalValueCents = 0;
+
+    for (const reqLine of activeReceipts) {
+      const poItem = poItems.find(
+        (pi) =>
+          (reqLine.poItemId && pi.id === reqLine.poItemId) ||
+          (!reqLine.poItemId && reqLine.productId && pi.productId === reqLine.productId)
+      );
+
+      if (!poItem) {
+        throw new AppSecurityError(
+          400,
+          'PO_ITEM_NOT_FOUND',
+          'Referenced item does not belong to this Purchase Order.'
+        );
+      }
+
+      const remainingToReceive = poItem.orderedQuantity - poItem.receivedQuantity;
+      if (reqLine.quantity > remainingToReceive) {
+        throw new AppSecurityError(
+          400,
+          'OVER_RECEIPT_FORBIDDEN',
+          `Cannot receive ${reqLine.quantity} units of '${poItem.productName}'; only ${remainingToReceive} remaining on PO.`
+        );
+      }
+
+      const newReceivedQty = poItem.receivedQuantity + reqLine.quantity;
+      await tx
+        .update(purchaseOrderItems)
+        .set({ receivedQuantity: newReceivedQty })
+        .where(eq(purchaseOrderItems.id, poItem.id));
+
+      poItem.receivedQuantity = newReceivedQty;
+
+      // Proportional monetary value of received goods (including item tax/discount)
+      const lineTotalCents = toCents(poItem.lineTotal);
+      const receivedValueCents = Math.round(
+        (lineTotalCents * reqLine.quantity) / Math.max(1, poItem.orderedQuantity)
+      );
+      grnTotalValueCents += receivedValueCents;
+
+      // Update inventory stock ONLY now on GRN!
+      if (poItem.productId !== null) {
+        await tx.execute(
+          sql`SELECT id FROM products WHERE id = ${poItem.productId} AND organization_id = ${organizationId} FOR UPDATE`
+        );
+        const [prod] = await tx
+          .select()
+          .from(products)
+          .where(
+            and(
+              eq(products.id, poItem.productId),
+              eq(products.organizationId, organizationId)
+            )
+          );
+
+        if (prod) {
+          const existingQty = Math.max(0, prod.stockQuantity);
+          const existingCostCents = toCents(prod.purchasePrice);
+          const incomingCostCents = toCents(poItem.unitCost);
+          const newStockQty = prod.stockQuantity + reqLine.quantity;
+          const weightedDenominator = existingQty + reqLine.quantity;
+          const nextCostCents =
+            weightedDenominator > 0
+              ? Math.round(
+                  (existingQty * existingCostCents + reqLine.quantity * incomingCostCents) /
+                    weightedDenominator
+                )
+              : incomingCostCents;
+
+          await tx
+            .update(products)
+            .set({
+              stockQuantity: newStockQty,
+              purchasePrice: fromCents(nextCostCents),
+              updatedAt: new Date(),
+            })
+            .where(eq(products.id, prod.id));
+
+          if (warehouseId !== null) {
+            const whStockRows = await tx
+              .select()
+              .from(warehouseStock)
+              .where(
+                and(
+                  eq(warehouseStock.organizationId, organizationId),
+                  eq(warehouseStock.warehouseId, warehouseId),
+                  eq(warehouseStock.productId, prod.id)
+                )
+              );
+
+            if (whStockRows.length > 0) {
+              await tx
+                .update(warehouseStock)
+                .set({
+                  quantity: whStockRows[0].quantity + reqLine.quantity,
+                  updatedAt: new Date(),
+                })
+                .where(eq(warehouseStock.id, whStockRows[0].id));
+            } else {
+              await tx.insert(warehouseStock).values({
+                organizationId,
+                warehouseId,
+                productId: prod.id,
+                quantity: reqLine.quantity,
+                reservedQuantity: 0,
+              });
+            }
+          }
+
+          await tx.insert(inventoryTransactions).values({
+            organizationId,
+            productId: prod.id,
+            warehouseId,
+            type: 'in',
+            quantity: reqLine.quantity,
+            unitCost: poItem.unitCost,
+            reason: `Goods Receipt ${grnNumber} (${po.poNumber})`,
+            referenceType: 'goods_receipt',
+            referenceId: grnNumber,
+            referenceNote: `GRN ${grnNumber} against PO ${po.poNumber}`,
+            actorEmail,
+          });
+        }
+      }
+
+      grnLinesSummary.push({
+        poItemId: poItem.id,
+        productId: poItem.productId,
+        sku: poItem.sku,
+        productName: poItem.productName,
+        receivedQuantity: reqLine.quantity,
+        backorderQuantity: Math.max(0, poItem.orderedQuantity - newReceivedQty),
+        unitCost: poItem.unitCost,
+      });
+    }
+
+    const allFullyReceived = poItems.every((pi) => pi.receivedQuantity >= pi.orderedQuantity);
+    const nextPoStatus = allFullyReceived ? 'received' : 'partially_received';
+
+    let history: any[] = [];
+    try {
+      history = JSON.parse(po.auditHistoryJson || '[]');
+    } catch {
+      history = [];
+    }
+    history.unshift({
+      timestamp: new Date().toISOString(),
+      actorEmail,
+      status: nextPoStatus,
+      note: `GRN ${grnNumber} recorded (${grnLinesSummary.length} item lines received).`,
+    });
+
+    const [createdGrn] = await tx
+      .insert(goodsReceipts)
+      .values({
+        organizationId,
+        purchaseOrderId: po.id,
+        supplierId: po.supplierId,
+        warehouseId,
+        grnNumber,
+        supplierDeliveryNote: sanitizeText(payload.supplierDeliveryNote, 100) || null,
+        receivedByEmail: actorEmail,
+        itemsJson: JSON.stringify(grnLinesSummary),
+        notes: sanitizeText(payload.notes, 500) || null,
+      })
+      .returning();
+
+    const [updatedPo] = await tx
+      .update(purchaseOrders)
+      .set({
+        status: nextPoStatus,
+        warehouseId,
+        auditHistoryJson: JSON.stringify(history),
+        updatedAt: new Date(),
+      })
+      .where(eq(purchaseOrders.id, po.id))
+      .returning();
+
+    // Update supplier totalPurchased and outstandingBalance for the goods actually received
+    const [supplier] = await tx
+      .select()
+      .from(suppliers)
+      .where(and(eq(suppliers.id, po.supplierId), eq(suppliers.organizationId, organizationId)));
+
+    if (supplier) {
+      const nextPurchasedCents = toCents(supplier.totalPurchased) + grnTotalValueCents;
+      const nextOutstandingCents = toCents(supplier.outstandingBalance) + grnTotalValueCents;
+
+      await tx
+        .update(suppliers)
+        .set({
+          totalPurchased: fromCents(nextPurchasedCents),
+          outstandingBalance: fromCents(nextOutstandingCents),
+          updatedAt: new Date(),
+        })
+        .where(eq(suppliers.id, supplier.id));
+    }
+
+    await tx.insert(auditLogs).values({
+      organizationId,
+      actorUserId,
+      actorEmail,
+      action: 'GOODS_RECEIPT_RECORDED',
+      entityType: 'goods_receipt',
+      entityId: String(createdGrn.id),
+      metadataJson: JSON.stringify({
+        grnNumber,
+        poNumber: po.poNumber,
+        nextPoStatus,
+        receivedValue: fromCents(grnTotalValueCents),
+      }),
+    });
+
+    return {
+      goodsReceipt: createdGrn,
+      purchaseOrder: updatedPo,
+      items: poItems,
+    };
+  });
+}
+
+export async function createPurchaseReturnWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  poId: number,
+  payload: Record<string, any>
+) {
+  const reason = sanitizeText(payload.reason, 300);
+  if (reason.length < 3) {
+    throw new AppSecurityError(
+      400,
+      'RETURN_REASON_REQUIRED',
+      'A reason (at least 3 characters) is required for a Purchase Return.'
+    );
+  }
+
+  return await db.transaction(async (tx) => {
+    const poRows = await tx
+      .select()
+      .from(purchaseOrders)
+      .where(and(eq(purchaseOrders.id, poId), eq(purchaseOrders.organizationId, organizationId)));
+
+    if (poRows.length === 0) {
+      throw new AppSecurityError(404, 'PO_NOT_FOUND', 'Purchase Order not found in this organization.');
+    }
+    const po = poRows[0];
+
+    const poItems = await tx
+      .select()
+      .from(purchaseOrderItems)
+      .where(
+        and(
+          eq(purchaseOrderItems.purchaseOrderId, poId),
+          eq(purchaseOrderItems.organizationId, organizationId)
+        )
+      );
+
+    const requestedReturns: Array<{ poItemId?: number; productId?: number; quantity: number }> =
+      Array.isArray(payload.items) && payload.items.length > 0
+        ? payload.items.map((r: any) => ({
+            poItemId: r.poItemId ? Number(r.poItemId) : undefined,
+            productId: r.productId ? Number(r.productId) : undefined,
+            quantity: Math.floor(Number(r.returnQuantity ?? r.quantity ?? 0)),
+          }))
+        : [];
+
+    const activeReturns = requestedReturns.filter((r) => r.quantity > 0);
+    if (activeReturns.length === 0) {
+      throw new AppSecurityError(
+        400,
+        'INVALID_RETURN_ITEMS',
+        'Specify at least one item and positive quantity to return.'
+      );
+    }
+
+    const [orgRow] = await tx
+      .select({ allowNegativeStock: organizations.allowNegativeStock })
+      .from(organizations)
+      .where(eq(organizations.id, organizationId));
+    const allowNegativeStock = Boolean(orgRow?.allowNegativeStock);
+
+    const returnNumber = sanitizeText(
+      payload.returnNumber || generatePhase3DocNumber('PRN'),
+      64
+    );
+    let totalCreditCents = 0;
+    const returnSummary: any[] = [];
+
+    for (const retLine of activeReturns) {
+      const poItem = poItems.find(
+        (pi) =>
+          (retLine.poItemId && pi.id === retLine.poItemId) ||
+          (!retLine.poItemId && retLine.productId && pi.productId === retLine.productId)
+      );
+      if (!poItem) {
+        throw new AppSecurityError(
+          400,
+          'PO_ITEM_NOT_FOUND',
+          'Returned item does not belong to this Purchase Order.'
+        );
+      }
+
+      const maxReturnable = poItem.receivedQuantity - poItem.returnedQuantity;
+      if (retLine.quantity > maxReturnable) {
+        throw new AppSecurityError(
+          400,
+          'INVALID_RETURN_QUANTITY',
+          `Cannot return ${retLine.quantity} units of '${poItem.productName}'; only ${maxReturnable} received units available to return.`
+        );
+      }
+
+      await tx
+        .update(purchaseOrderItems)
+        .set({ returnedQuantity: poItem.returnedQuantity + retLine.quantity })
+        .where(eq(purchaseOrderItems.id, poItem.id));
+
+      const lineTotalCents = toCents(poItem.lineTotal);
+      const lineCreditCents = Math.round(
+        (lineTotalCents * retLine.quantity) / Math.max(1, poItem.orderedQuantity)
+      );
+      totalCreditCents += lineCreditCents;
+
+      if (poItem.productId !== null) {
+        await tx.execute(
+          sql`SELECT id FROM products WHERE id = ${poItem.productId} AND organization_id = ${organizationId} FOR UPDATE`
+        );
+        const [prod] = await tx
+          .select()
+          .from(products)
+          .where(
+            and(
+              eq(products.id, poItem.productId),
+              eq(products.organizationId, organizationId)
+            )
+          );
+
+        if (prod) {
+          const nextStock = prod.stockQuantity - retLine.quantity;
+          if (!allowNegativeStock && nextStock < 0) {
+            throw new AppSecurityError(
+              400,
+              'INSUFFICIENT_STOCK_FOR_RETURN',
+              `Insufficient on-hand stock for '${prod.name}' to complete purchase return.`
+            );
+          }
+
+          await tx
+            .update(products)
+            .set({
+              stockQuantity: nextStock,
+              updatedAt: new Date(),
+            })
+            .where(eq(products.id, prod.id));
+
+          await tx.insert(inventoryTransactions).values({
+            organizationId,
+            productId: prod.id,
+            warehouseId: po.warehouseId,
+            type: 'out',
+            quantity: retLine.quantity,
+            unitCost: poItem.unitCost,
+            reason: `Purchase Return ${returnNumber}: ${reason}`,
+            referenceType: 'purchase_return',
+            referenceId: returnNumber,
+            referenceNote: `Purchase Return ${returnNumber} on PO ${po.poNumber}`,
+            actorEmail,
+          });
+        }
+      }
+
+      returnSummary.push({
+        poItemId: poItem.id,
+        productId: poItem.productId,
+        sku: poItem.sku,
+        productName: poItem.productName,
+        returnedQuantity: retLine.quantity,
+        creditAmount: fromCents(lineCreditCents),
+      });
+    }
+
+    const [createdReturn] = await tx
+      .insert(purchaseReturns)
+      .values({
+        organizationId,
+        purchaseOrderId: po.id,
+        supplierId: po.supplierId,
+        warehouseId: po.warehouseId,
+        returnNumber,
+        reason,
+        totalCreditAmount: fromCents(totalCreditCents),
+        itemsJson: JSON.stringify(returnSummary),
+      })
+      .returning();
+
+    const nextPoBalanceCents = Math.max(0, toCents(po.balanceDue) - totalCreditCents);
+    const [updatedPo] = await tx
+      .update(purchaseOrders)
+      .set({
+        balanceDue: fromCents(nextPoBalanceCents),
+        updatedAt: new Date(),
+      })
+      .where(eq(purchaseOrders.id, po.id))
+      .returning();
+
+    const [supplier] = await tx
+      .select()
+      .from(suppliers)
+      .where(and(eq(suppliers.id, po.supplierId), eq(suppliers.organizationId, organizationId)));
+
+    if (supplier) {
+      const nextOutCents = Math.max(0, toCents(supplier.outstandingBalance) - totalCreditCents);
+      const nextPurchCents = Math.max(0, toCents(supplier.totalPurchased) - totalCreditCents);
+      await tx
+        .update(suppliers)
+        .set({
+          outstandingBalance: fromCents(nextOutCents),
+          totalPurchased: fromCents(nextPurchCents),
+          updatedAt: new Date(),
+        })
+        .where(eq(suppliers.id, supplier.id));
+    }
+
+    await tx.insert(auditLogs).values({
+      organizationId,
+      actorUserId,
+      actorEmail,
+      action: 'PURCHASE_RETURN_CREATED',
+      entityType: 'purchase_return',
+      entityId: String(createdReturn.id),
+      metadataJson: JSON.stringify({
+        returnNumber,
+        poNumber: po.poNumber,
+        totalCreditAmount: fromCents(totalCreditCents),
+        reason,
+      }),
+    });
+
+    return {
+      purchaseReturn: createdReturn,
+      purchaseOrder: updatedPo,
+    };
+  });
+}
+
+export async function recordSupplierPaymentWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  payload: Record<string, any>
+) {
+  const supplierId = Number(payload.supplierId);
+  if (!supplierId || Number.isNaN(supplierId) || supplierId <= 0) {
+    throw new AppSecurityError(400, 'INVALID_SUPPLIER', 'Supplier ID is required.');
+  }
+
+  const amountStr = validatePositiveAmount(payload.amount, 'Supplier payment amount', false);
+  const amountCents = toCents(amountStr);
+  const purchaseOrderId =
+    payload.purchaseOrderId !== undefined &&
+    payload.purchaseOrderId !== null &&
+    payload.purchaseOrderId !== ''
+      ? Number(payload.purchaseOrderId)
+      : null;
+
+  const method = sanitizeText(payload.method || 'Bank Transfer', 64);
+  const referenceNumber = sanitizeText(payload.referenceNumber, 80) || null;
+  const notes = sanitizeText(payload.notes, 500) || null;
+
+  return await db.transaction(async (tx) => {
+    const supRows = await tx
+      .select()
+      .from(suppliers)
+      .where(and(eq(suppliers.id, supplierId), eq(suppliers.organizationId, organizationId)));
+
+    if (supRows.length === 0) {
+      throw new AppSecurityError(404, 'SUPPLIER_NOT_FOUND', 'Supplier not found in this organization.');
+    }
+    const supplier = supRows[0];
+
+    // Prevent duplicate supplier payment reference numbers
+    if (referenceNumber) {
+      const dupRows = await tx
+        .select()
+        .from(supplierPayments)
+        .where(
+          and(
+            eq(supplierPayments.organizationId, organizationId),
+            eq(supplierPayments.supplierId, supplierId),
+            eq(supplierPayments.referenceNumber, referenceNumber)
+          )
+        );
+      if (dupRows.length > 0) {
+        throw new AppSecurityError(
+          409,
+          'DUPLICATE_SUPPLIER_PAYMENT',
+          `A supplier payment with reference '${referenceNumber}' has already been recorded.`
+        );
+      }
+    }
+
+    let updatedPo: any = null;
+    if (purchaseOrderId !== null) {
+      const poRows = await tx
+        .select()
+        .from(purchaseOrders)
+        .where(
+          and(
+            eq(purchaseOrders.id, purchaseOrderId),
+            eq(purchaseOrders.organizationId, organizationId)
+          )
+        );
+      if (poRows.length === 0 || poRows[0].supplierId !== supplierId) {
+        throw new AppSecurityError(
+          403,
+          'CROSS_TENANT_REFERENCE',
+          'Purchase order does not belong to this supplier/organization.'
+        );
+      }
+      const po = poRows[0];
+      const poBalanceCents = toCents(po.balanceDue);
+      if (amountCents > poBalanceCents) {
+        throw new AppSecurityError(
+          400,
+          'PAYMENT_EXCEEDS_PO_BALANCE',
+          `Payment (${fromCents(amountCents)}) exceeds PO ${po.poNumber} balance due (${po.balanceDue}).`
+        );
+      }
+
+      const nextPaidCents = toCents(po.amountPaid) + amountCents;
+      const nextBalanceCents = Math.max(0, poBalanceCents - amountCents);
+      const [poAfter] = await tx
+        .update(purchaseOrders)
+        .set({
+          amountPaid: fromCents(nextPaidCents),
+          balanceDue: fromCents(nextBalanceCents),
+          updatedAt: new Date(),
+        })
+        .where(eq(purchaseOrders.id, po.id))
+        .returning();
+      updatedPo = poAfter;
+    } else {
+      const supBalanceCents = toCents(supplier.outstandingBalance);
+      if (supBalanceCents > 0 && amountCents > supBalanceCents) {
+        throw new AppSecurityError(
+          400,
+          'PAYMENT_EXCEEDS_SUPPLIER_BALANCE',
+          `Payment (${fromCents(amountCents)}) exceeds supplier outstanding balance (${supplier.outstandingBalance}).`
+        );
+      }
+    }
+
+    const paymentNumber = sanitizeText(
+      payload.paymentNumber || generatePhase3DocNumber('SPAY'),
+      64
+    );
+
+    const [createdPayment] = await tx
+      .insert(supplierPayments)
+      .values({
+        organizationId,
+        supplierId,
+        purchaseOrderId,
+        paymentNumber,
+        amount: fromCents(amountCents),
+        method,
+        referenceNumber,
+        notes,
+      })
+      .returning();
+
+    const nextSupplierBalanceCents = Math.max(
+      0,
+      toCents(supplier.outstandingBalance) - amountCents
+    );
+
+    const [updatedSupplier] = await tx
+      .update(suppliers)
+      .set({
+        outstandingBalance: fromCents(nextSupplierBalanceCents),
+        updatedAt: new Date(),
+      })
+      .where(eq(suppliers.id, supplierId))
+      .returning();
+
+    await tx.insert(auditLogs).values({
+      organizationId,
+      actorUserId,
+      actorEmail,
+      action: 'SUPPLIER_PAYMENT_RECORDED',
+      entityType: 'supplier_payment',
+      entityId: String(createdPayment.id),
+      metadataJson: JSON.stringify({
+        paymentNumber,
+        supplierName: supplier.name,
+        amount: fromCents(amountCents),
+        newOutstandingBalance: fromCents(nextSupplierBalanceCents),
+      }),
+    });
+
+    return {
+      payment: createdPayment,
+      supplier: updatedSupplier,
+      purchaseOrder: updatedPo,
+    };
+  });
+}
+
+// ============================================================================
+// MODULE 3: INCOME & EXPENSE MANAGEMENT
+// ============================================================================
+
+export async function createIncomeWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  payload: Record<string, any>
+) {
+  const category = sanitizeText(payload.category || 'Operating Revenue', 80);
+  const sourceName = sanitizeText(payload.sourceName || payload.vendor || payload.clientName, 140);
+  if (sourceName.length < 2) {
+    throw new AppSecurityError(
+      400,
+      'INVALID_INCOME_SOURCE',
+      'Income source or payer name is required (at least 2 characters).'
+    );
+  }
+
+  const amountStr = validatePositiveAmount(payload.amount, 'Income amount', false);
+  const taxAmountStr = validatePositiveAmount(payload.taxAmount ?? 0, 'Income tax amount', true);
+  const status = ['paid', 'pending', 'overdue'].includes(payload.status) ? payload.status : 'paid';
+  const incomeDate =
+    sanitizeText(payload.incomeDate, 32) || new Date().toISOString().slice(0, 10);
+  const dueDate = sanitizeText(payload.dueDate, 32) || null;
+  const paymentMethod = sanitizeText(payload.paymentMethod || 'Bank Transfer', 64);
+  const referenceNumber = sanitizeText(payload.referenceNumber, 80) || null;
+  const description = sanitizeText(payload.description, 1000) || null;
+  const attachmentUrl = sanitizeText(payload.attachmentUrl, 500) || null;
+  const attachmentName = sanitizeText(payload.attachmentName, 160) || null;
+  const isRecurring = Boolean(payload.isRecurring);
+  const recurringInterval =
+    isRecurring && ['monthly', 'quarterly', 'annual'].includes(payload.recurringInterval)
+      ? payload.recurringInterval
+      : null;
+
+  const customerId =
+    payload.customerId !== undefined && payload.customerId !== null && payload.customerId !== ''
+      ? Number(payload.customerId)
+      : null;
+  const supplierId =
+    payload.supplierId !== undefined && payload.supplierId !== null && payload.supplierId !== ''
+      ? Number(payload.supplierId)
+      : null;
+
+  return await db.transaction(async (tx) => {
+    if (customerId !== null) {
+      const custRows = await tx
+        .select()
+        .from(customers)
+        .where(and(eq(customers.id, customerId), eq(customers.organizationId, organizationId)));
+      if (custRows.length === 0) {
+        throw new AppSecurityError(
+          403,
+          'CROSS_TENANT_REFERENCE',
+          'Customer does not belong to this organization.'
+        );
+      }
+    }
+
+    if (supplierId !== null) {
+      const supRows = await tx
+        .select()
+        .from(suppliers)
+        .where(and(eq(suppliers.id, supplierId), eq(suppliers.organizationId, organizationId)));
+      if (supRows.length === 0) {
+        throw new AppSecurityError(
+          403,
+          'CROSS_TENANT_REFERENCE',
+          'Supplier does not belong to this organization.'
+        );
+      }
+    }
+
+    if (referenceNumber) {
+      const dupRows = await tx
+        .select()
+        .from(incomes)
+        .where(
+          and(
+            eq(incomes.organizationId, organizationId),
+            eq(incomes.referenceNumber, referenceNumber)
+          )
+        );
+      if (dupRows.length > 0) {
+        throw new AppSecurityError(
+          409,
+          'DUPLICATE_INCOME_REFERENCE',
+          `An income entry with reference '${referenceNumber}' already exists.`
+        );
+      }
+    }
+
+    const incomeNumber = sanitizeText(
+      payload.incomeNumber || generatePhase3DocNumber('INC'),
+      64
+    );
+
+    const [created] = await tx
+      .insert(incomes)
+      .values({
+        organizationId,
+        incomeNumber,
+        category,
+        sourceName,
+        description,
+        amount: amountStr,
+        taxAmount: taxAmountStr,
+        status,
+        incomeDate,
+        dueDate,
+        paymentMethod,
+        referenceNumber,
+        customerId,
+        supplierId,
+        attachmentUrl,
+        attachmentName,
+        isRecurring,
+        recurringInterval,
+      })
+      .returning();
+
+    await tx.insert(auditLogs).values({
+      organizationId,
+      actorUserId,
+      actorEmail,
+      action: 'INCOME_RECORDED',
+      entityType: 'income',
+      entityId: String(created.id),
+      metadataJson: JSON.stringify({
+        incomeNumber,
+        category,
+        sourceName,
+        amount: amountStr,
+        status,
+      }),
+    });
+
+    return created;
+  });
+}
+
+export async function updateIncomeStatusWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  incomeId: number,
+  payload: Record<string, any>
+) {
+  const status = sanitizeText(payload.status, 32);
+  if (!['paid', 'pending', 'overdue'].includes(status)) {
+    throw new AppSecurityError(400, 'INVALID_INCOME_STATUS', 'Invalid income status.');
+  }
+
+  return await db.transaction(async (tx) => {
+    const existing = await tx
+      .select()
+      .from(incomes)
+      .where(and(eq(incomes.id, incomeId), eq(incomes.organizationId, organizationId)));
+    if (existing.length === 0) {
+      throw new AppSecurityError(404, 'INCOME_NOT_FOUND', 'Income record not found.');
+    }
+
+    const [updated] = await tx
+      .update(incomes)
+      .set({ status, updatedAt: new Date() })
+      .where(eq(incomes.id, incomeId))
+      .returning();
+
+    await tx.insert(auditLogs).values({
+      organizationId,
+      actorUserId,
+      actorEmail,
+      action: 'INCOME_STATUS_UPDATED',
+      entityType: 'income',
+      entityId: String(incomeId),
+      metadataJson: JSON.stringify({ incomeNumber: updated.incomeNumber, status }),
+    });
+
+    return updated;
+  });
+}
+
+export async function createExpenseWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  payload: Record<string, any>
+) {
+  const category = sanitizeText(payload.category || 'Operations & Cloud', 80);
+  const vendor = sanitizeText(payload.vendor, 140);
+  if (vendor.length < 2) {
+    throw new AppSecurityError(
+      400,
+      'INVALID_EXPENSE_VENDOR',
+      'Expense vendor or payee name is required (at least 2 characters).'
+    );
+  }
+
+  const amountStr = validatePositiveAmount(payload.amount, 'Expense amount', false);
+  const taxAmountStr = validatePositiveAmount(payload.taxAmount ?? 0, 'Expense tax amount', true);
+  const status = ['pending', 'approved', 'paid', 'overdue', 'rejected', 'reimbursed'].includes(
+    payload.status
+  )
+    ? payload.status
+    : 'pending';
+
+  const expenseDate =
+    sanitizeText(payload.expenseDate, 32) || new Date().toISOString().slice(0, 10);
+  const dueDate = sanitizeText(payload.dueDate, 32) || null;
+  const paymentMethod = sanitizeText(payload.paymentMethod || 'Bank Transfer', 64);
+  const referenceNumber = sanitizeText(payload.referenceNumber, 80) || null;
+  const description = sanitizeText(payload.description, 1000) || null;
+  const receiptUrl = sanitizeText(payload.receiptUrl, 500) || null;
+  const receiptName = sanitizeText(payload.receiptName, 160) || null;
+  const isRecurring = Boolean(payload.isRecurring);
+  const recurringInterval =
+    isRecurring && ['monthly', 'quarterly', 'annual'].includes(payload.recurringInterval)
+      ? payload.recurringInterval
+      : null;
+
+  const supplierId =
+    payload.supplierId !== undefined && payload.supplierId !== null && payload.supplierId !== ''
+      ? Number(payload.supplierId)
+      : null;
+  const customerId =
+    payload.customerId !== undefined && payload.customerId !== null && payload.customerId !== ''
+      ? Number(payload.customerId)
+      : null;
+
+  return await db.transaction(async (tx) => {
+    if (supplierId !== null) {
+      const supRows = await tx
+        .select()
+        .from(suppliers)
+        .where(and(eq(suppliers.id, supplierId), eq(suppliers.organizationId, organizationId)));
+      if (supRows.length === 0) {
+        throw new AppSecurityError(
+          403,
+          'CROSS_TENANT_REFERENCE',
+          'Supplier does not belong to this organization.'
+        );
+      }
+    }
+
+    if (customerId !== null) {
+      const custRows = await tx
+        .select()
+        .from(customers)
+        .where(and(eq(customers.id, customerId), eq(customers.organizationId, organizationId)));
+      if (custRows.length === 0) {
+        throw new AppSecurityError(
+          403,
+          'CROSS_TENANT_REFERENCE',
+          'Customer does not belong to this organization.'
+        );
+      }
+    }
+
+    if (referenceNumber) {
+      const dupRows = await tx
+        .select()
+        .from(expenses)
+        .where(
+          and(
+            eq(expenses.organizationId, organizationId),
+            eq(expenses.referenceNumber, referenceNumber)
+          )
+        );
+      if (dupRows.length > 0) {
+        throw new AppSecurityError(
+          409,
+          'DUPLICATE_EXPENSE_REFERENCE',
+          `An expense with reference '${referenceNumber}' has already been recorded.`
+        );
+      }
+    }
+
+    const isPreApproved = ['approved', 'paid', 'reimbursed'].includes(status);
+
+    const [created] = await tx
+      .insert(expenses)
+      .values({
+        organizationId,
+        category,
+        vendor,
+        description,
+        amount: amountStr,
+        taxAmount: taxAmountStr,
+        status,
+        expenseDate,
+        dueDate,
+        paymentMethod,
+        referenceNumber,
+        supplierId,
+        customerId,
+        receiptUrl,
+        receiptName,
+        isRecurring,
+        recurringInterval,
+        approvedByEmail: isPreApproved ? actorEmail : null,
+        approvedAt: isPreApproved ? new Date() : null,
+      })
+      .returning();
+
+    await tx.insert(auditLogs).values({
+      organizationId,
+      actorUserId,
+      actorEmail,
+      action: 'EXPENSE_CREATED',
+      entityType: 'expense',
+      entityId: String(created.id),
+      metadataJson: JSON.stringify({
+        category,
+        vendor,
+        amount: amountStr,
+        taxAmount: taxAmountStr,
+        status,
+      }),
+    });
+
+    return created;
+  });
+}
+
+export async function updateExpenseApprovalWorkflow(
+  organizationId: number,
+  actorUserId: number,
+  actorEmail: string,
+  actorRole: string,
+  expenseId: number,
+  payload: Record<string, any>
+) {
+  const status = sanitizeText(payload.status, 32);
+  if (!['pending', 'approved', 'paid', 'overdue', 'rejected', 'reimbursed'].includes(status)) {
+    throw new AppSecurityError(400, 'INVALID_EXPENSE_STATUS', 'Invalid expense status.');
+  }
+
+  // Only owner, admin, or manager can approve, pay, reimburse, or reject expenses
+  if (
+    ['approved', 'paid', 'reimbursed', 'rejected'].includes(status) &&
+    !['owner', 'admin', 'manager'].includes(actorRole)
+  ) {
+    throw new AppSecurityError(
+      403,
+      'EXPENSE_APPROVAL_FORBIDDEN',
+      'Only Workspace Owners, Admins, or Managers can approve, reject, or settle expenses.'
+    );
+  }
+
+  return await db.transaction(async (tx) => {
+    const existingRows = await tx
+      .select()
+      .from(expenses)
+      .where(and(eq(expenses.id, expenseId), eq(expenses.organizationId, organizationId)));
+
+    if (existingRows.length === 0) {
+      throw new AppSecurityError(404, 'EXPENSE_NOT_FOUND', 'Expense not found in this organization.');
+    }
+
+    const isApprovalAction = ['approved', 'paid', 'reimbursed'].includes(status);
+
+    const [updated] = await tx
+      .update(expenses)
+      .set({
+        status,
+        ...(isApprovalAction
+          ? { approvedByEmail: actorEmail, approvedAt: new Date() }
+          : {}),
+      })
+      .where(eq(expenses.id, expenseId))
+      .returning();
+
+    await tx.insert(auditLogs).values({
+      organizationId,
+      actorUserId,
+      actorEmail,
+      action: `EXPENSE_${status.toUpperCase()}`,
+      entityType: 'expense',
+      entityId: String(expenseId),
+      metadataJson: JSON.stringify({
+        vendor: updated.vendor,
+        amount: updated.amount,
+        status,
+        approvedByEmail: updated.approvedByEmail,
+      }),
+    });
+
+    return updated;
+  });
+}
+
+// ============================================================================
+// MODULE 4: REAL DATABASE-BACKED FINANCIAL REPORTING ENGINE
+// ============================================================================
+
+function isWithinDateRange(
+  dateVal: Date | string | null | undefined,
+  startDate?: string,
+  endDate?: string
+): boolean {
+  if (!startDate && !endDate) return true;
+  if (!dateVal) return true;
+
+  const iso =
+    dateVal instanceof Date
+      ? dateVal.toISOString().slice(0, 10)
+      : String(dateVal).slice(0, 10);
+
+  if (startDate && iso < startDate) return false;
+  if (endDate && iso > endDate) return false;
+  return true;
+}
+
+export async function getFinancialReportsWorkflow(
+  organizationId: number,
+  filters: { startDate?: string; endDate?: string } = {}
+) {
+  const startDate = filters.startDate ? sanitizeText(filters.startDate, 10) : undefined;
+  const endDate = filters.endDate ? sanitizeText(filters.endDate, 10) : undefined;
+
+  const [
+    orgRows,
+    allProducts,
+    allInventoryTx,
+    allOrders,
+    allOrderItems,
+    allQuotations,
+    allInvoices,
+    allPayments,
+    allSuppliers,
+    allPurchaseOrders,
+    allGrns,
+    allPurchaseReturns,
+    allSupplierPayments,
+    allIncomes,
+    allExpenses,
+  ] = await Promise.all([
+    db.select().from(organizations).where(eq(organizations.id, organizationId)),
+    db.select().from(products).where(eq(products.organizationId, organizationId)),
+    db
+      .select()
+      .from(inventoryTransactions)
+      .where(eq(inventoryTransactions.organizationId, organizationId)),
+    db.select().from(orders).where(eq(orders.organizationId, organizationId)),
+    db.select().from(orderItems).where(eq(orderItems.organizationId, organizationId)),
+    db.select().from(quotations).where(eq(quotations.organizationId, organizationId)),
+    db.select().from(invoices).where(eq(invoices.organizationId, organizationId)),
+    db.select().from(payments).where(eq(payments.organizationId, organizationId)),
+    db.select().from(suppliers).where(eq(suppliers.organizationId, organizationId)),
+    db.select().from(purchaseOrders).where(eq(purchaseOrders.organizationId, organizationId)),
+    db.select().from(goodsReceipts).where(eq(goodsReceipts.organizationId, organizationId)),
+    db.select().from(purchaseReturns).where(eq(purchaseReturns.organizationId, organizationId)),
+    db
+      .select()
+      .from(supplierPayments)
+      .where(eq(supplierPayments.organizationId, organizationId)),
+    db.select().from(incomes).where(eq(incomes.organizationId, organizationId)),
+    db.select().from(expenses).where(eq(expenses.organizationId, organizationId)),
+  ]);
+
+  const org = orgRows[0] || null;
+  const productMap = new Map(allProducts.map((p) => [p.id, p]));
+
+  // Filter records by date range
+  const invoicesInRange = allInvoices.filter((i) =>
+    isWithinDateRange(i.createdAt, startDate, endDate)
+  );
+  const paymentsInRange = allPayments.filter((p) =>
+    isWithinDateRange(p.paidAt, startDate, endDate)
+  );
+  const ordersInRange = allOrders.filter((o) =>
+    isWithinDateRange(o.createdAt, startDate, endDate)
+  );
+  const quotationsInRange = allQuotations.filter((q) =>
+    isWithinDateRange(q.createdAt, startDate, endDate)
+  );
+  const posInRange = allPurchaseOrders.filter((po) =>
+    isWithinDateRange(po.createdAt, startDate, endDate)
+  );
+  const grnsInRange = allGrns.filter((g) =>
+    isWithinDateRange(g.receivedAt, startDate, endDate)
+  );
+  const returnsInRange = allPurchaseReturns.filter((r) =>
+    isWithinDateRange(r.createdAt, startDate, endDate)
+  );
+  const supPaymentsInRange = allSupplierPayments.filter((sp) =>
+    isWithinDateRange(sp.paidAt, startDate, endDate)
+  );
+  const incomesInRange = allIncomes.filter((inc) =>
+    isWithinDateRange(inc.incomeDate || inc.createdAt, startDate, endDate)
+  );
+  const expensesInRange = allExpenses.filter((exp) =>
+    isWithinDateRange(exp.expenseDate || exp.incurredAt, startDate, endDate)
+  );
+
+  // 1. PROFIT & LOSS (P&L) STATEMENT (Integer-cents accurate)
+  const activeInvoices = invoicesInRange.filter((i) => i.status !== 'cancelled');
+  const invoicedSubtotalCents = activeInvoices.reduce(
+    (sum, i) => sum + toCents(i.subtotalAmount) - toCents(i.discountAmount),
+    0
+  );
+  const invoicedTaxCents = activeInvoices.reduce((sum, i) => sum + toCents(i.taxAmount), 0);
+  const invoicedGrossTotalCents = activeInvoices.reduce(
+    (sum, i) => sum + toCents(i.totalAmount),
+    0
+  );
+
+  const directIncomeGrossCents = incomesInRange.reduce((sum, inc) => sum + toCents(inc.amount), 0);
+  const directIncomeTaxCents = incomesInRange.reduce(
+    (sum, inc) => sum + toCents(inc.taxAmount),
+    0
+  );
+  const directIncomeNetCents = Math.max(0, directIncomeGrossCents - directIncomeTaxCents);
+
+  const totalOperatingRevenueCents = invoicedSubtotalCents + directIncomeNetCents;
+
+  // COGS from fulfilled/confirmed orders in range (using product purchasePrice)
+  const activeOrderIdsInRange = new Set(
+    ordersInRange
+      .filter((o) => ['confirmed', 'processing', 'completed'].includes(o.status))
+      .map((o) => o.id)
+  );
+  let cogsCents = 0;
+  for (const oi of allOrderItems) {
+    if (activeOrderIdsInRange.has(oi.orderId) && oi.productId !== null) {
+      const prod = productMap.get(oi.productId);
+      const unitCostCents = toCents(prod?.purchasePrice || 0);
+      cogsCents += oi.quantity * unitCostCents;
+    }
+  }
+
+  const grossProfitCents = totalOperatingRevenueCents - cogsCents;
+  const grossMarginPercent =
+    totalOperatingRevenueCents > 0
+      ? Number(((grossProfitCents / totalOperatingRevenueCents) * 100).toFixed(2))
+      : 0;
+
+  // Recognized Operating Expenses (approved, paid, reimbursed — excluding rejected)
+  const recognizedExpenses = expensesInRange.filter((e) =>
+    ['approved', 'paid', 'reimbursed'].includes(e.status)
+  );
+  const pendingExpenses = expensesInRange.filter((e) =>
+    ['pending', 'overdue'].includes(e.status)
+  );
+
+  const operatingExpensesNetCents = recognizedExpenses.reduce(
+    (sum, e) => sum + Math.max(0, toCents(e.amount) - toCents(e.taxAmount)),
+    0
+  );
+  const operatingExpensesGrossCents = recognizedExpenses.reduce(
+    (sum, e) => sum + toCents(e.amount),
+    0
+  );
+
+  const netProfitCents = grossProfitCents - operatingExpensesNetCents;
+  const netMarginPercent =
+    totalOperatingRevenueCents > 0
+      ? Number(((netProfitCents / totalOperatingRevenueCents) * 100).toFixed(2))
+      : 0;
+
+  // 2. CASH FLOW STATEMENT (Strictly real cash collected vs real cash paid out)
+  // NEVER treats unpaid invoices as received cash!
+  const customerPaymentsCollectedCents = paymentsInRange.reduce(
+    (sum, p) => sum + toCents(p.amount),
+    0
+  );
+  const paidDirectIncomesCents = incomesInRange
+    .filter((inc) => inc.status === 'paid')
+    .reduce((sum, inc) => sum + toCents(inc.amount), 0);
+
+  const totalCashInflowCents = customerPaymentsCollectedCents + paidDirectIncomesCents;
+
+  const supplierPaymentsDisbursedCents = supPaymentsInRange.reduce(
+    (sum, sp) => sum + toCents(sp.amount),
+    0
+  );
+  const paidExpensesOutflowCents = expensesInRange
+    .filter((e) => ['paid', 'reimbursed', 'approved'].includes(e.status))
+    .reduce((sum, e) => sum + toCents(e.amount), 0);
+
+  const totalCashOutflowCents = supplierPaymentsDisbursedCents + paidExpensesOutflowCents;
+  const netCashFlowCents = totalCashInflowCents - totalCashOutflowCents;
+
+  // 3. ACCOUNTS RECEIVABLE (Outstanding Customer Invoices)
+  const outstandingInvoices = allInvoices
+    .filter((i) => i.status !== 'cancelled' && toCents(i.balanceDue) > 0)
+    .map((i) => ({
+      id: i.id,
+      invoiceNumber: i.invoiceNumber,
+      clientName: i.clientName,
+      status: i.status,
+      dueDate: i.dueDate,
+      totalAmount: i.totalAmount,
+      amountPaid: i.amountPaid,
+      balanceDue: i.balanceDue,
+    }));
+  const totalAccountsReceivableCents = outstandingInvoices.reduce(
+    (sum, i) => sum + toCents(i.balanceDue),
+    0
+  );
+
+  // 4. ACCOUNTS PAYABLE (Outstanding Supplier Balances & Unpaid POs)
+  const suppliersWithBalance = allSuppliers
+    .filter((s) => toCents(s.outstandingBalance) > 0)
+    .map((s) => ({
+      id: s.id,
+      supplierCode: s.supplierCode,
+      name: s.name,
+      company: s.company,
+      outstandingBalance: s.outstandingBalance,
+      totalPurchased: s.totalPurchased,
+    }));
+  const totalAccountsPayableCents = suppliersWithBalance.reduce(
+    (sum, s) => sum + toCents(s.outstandingBalance),
+    0
+  );
+
+  const unpaidPurchaseOrders = allPurchaseOrders
+    .filter((po) => po.status !== 'cancelled' && toCents(po.balanceDue) > 0)
+    .map((po) => ({
+      id: po.id,
+      poNumber: po.poNumber,
+      supplierName: po.supplierName,
+      status: po.status,
+      totalAmount: po.totalAmount,
+      amountPaid: po.amountPaid,
+      balanceDue: po.balanceDue,
+    }));
+
+  // 5. TAX / GST SUMMARY
+  const outputInvoiceTaxCents = activeInvoices.reduce(
+    (sum, i) => sum + toCents(i.taxAmount),
+    0
+  );
+  const outputIncomeTaxCents = directIncomeTaxCents;
+  const totalOutputTaxCents = outputInvoiceTaxCents + outputIncomeTaxCents;
+
+  const activePosInRange = posInRange.filter((po) => po.status !== 'cancelled');
+  const inputPurchaseTaxCents = activePosInRange.reduce(
+    (sum, po) => sum + toCents(po.taxAmount),
+    0
+  );
+  const inputExpenseTaxCents = recognizedExpenses.reduce(
+    (sum, e) => sum + toCents(e.taxAmount),
+    0
+  );
+  const totalInputTaxCents = inputPurchaseTaxCents + inputExpenseTaxCents;
+  const netTaxPayableCents = totalOutputTaxCents - totalInputTaxCents;
+
+  // 6. INVENTORY VALUATION REPORT (Weighted Average Cost)
+  const activeCatalog = allProducts.filter((p) => !p.isArchived);
+  let totalInventoryCostCents = 0;
+  let totalInventoryRetailCents = 0;
+  let lowStockCount = 0;
+  let outOfStockCount = 0;
+
+  const inventoryValuationItems = activeCatalog.map((p) => {
+    const onHand = p.stockQuantity;
+    const reserved = p.reservedQuantity || 0;
+    const available = onHand - reserved;
+    const unitCostCents = toCents(p.purchasePrice);
+    const retailPriceCents = toCents(p.unitPrice);
+    const totalCostCents = Math.max(0, onHand) * unitCostCents;
+    const totalRetailCents = Math.max(0, onHand) * retailPriceCents;
+
+    totalInventoryCostCents += totalCostCents;
+    totalInventoryRetailCents += totalRetailCents;
+    if (available <= 0) outOfStockCount++;
+    else if (available <= p.reorderLevel) lowStockCount++;
+
+    return {
+      id: p.id,
+      sku: p.sku,
+      barcode: p.barcode,
+      name: p.name,
+      category: p.category,
+      stockQuantity: onHand,
+      reservedQuantity: reserved,
+      availableQuantity: available,
+      reorderLevel: p.reorderLevel,
+      unitCost: fromCents(unitCostCents),
+      sellingPrice: fromCents(retailPriceCents),
+      valuationCost: fromCents(totalCostCents),
+      retailValue: fromCents(totalRetailCents),
+      estimatedMargin: fromCents(totalRetailCents - totalCostCents),
+    };
+  });
+
+  // 7. TOP-SELLING PRODUCTS
+  const productSalesAgg = new Map<
+    string,
+    {
+      productId: number | null;
+      sku: string;
+      productName: string;
+      unitsSold: number;
+      revenueCents: number;
+      cogsCents: number;
+    }
+  >();
+
+  for (const oi of allOrderItems) {
+    if (!activeOrderIdsInRange.has(oi.orderId)) continue;
+    const key = oi.productId ? `prod-${oi.productId}` : `name-${oi.productName}`;
+    const prod = oi.productId ? productMap.get(oi.productId) : undefined;
+    const existing = productSalesAgg.get(key) || {
+      productId: oi.productId,
+      sku: oi.sku || prod?.sku || 'CUSTOM',
+      productName: prod?.name || oi.productName,
+      unitsSold: 0,
+      revenueCents: 0,
+      cogsCents: 0,
+    };
+
+    existing.unitsSold += oi.quantity;
+    existing.revenueCents += toCents(oi.lineTotal);
+    existing.cogsCents += oi.quantity * toCents(prod?.purchasePrice || 0);
+    productSalesAgg.set(key, existing);
+  }
+
+  const topSellingProducts = Array.from(productSalesAgg.values())
+    .sort((a, b) => b.revenueCents - a.revenueCents)
+    .slice(0, 10)
+    .map((item) => ({
+      productId: item.productId,
+      sku: item.sku,
+      productName: item.productName,
+      unitsSold: item.unitsSold,
+      revenue: fromCents(item.revenueCents),
+      cogs: fromCents(item.cogsCents),
+      grossProfit: fromCents(item.revenueCents - item.cogsCents),
+    }));
+
+  // 8. EXPENSE CATEGORY BREAKDOWN
+  const expenseByCategoryMap = new Map<
+    string,
+    { category: string; count: number; amountCents: number; taxCents: number }
+  >();
+  let allExpensesTotalCents = 0;
+
+  for (const exp of expensesInRange.filter((e) => e.status !== 'rejected')) {
+    const cat = exp.category || 'Uncategorized';
+    const amtCents = toCents(exp.amount);
+    const taxCents = toCents(exp.taxAmount);
+    allExpensesTotalCents += amtCents;
+
+    const current = expenseByCategoryMap.get(cat) || {
+      category: cat,
+      count: 0,
+      amountCents: 0,
+      taxCents: 0,
+    };
+    current.count += 1;
+    current.amountCents += amtCents;
+    current.taxCents += taxCents;
+    expenseByCategoryMap.set(cat, current);
+  }
+
+  const expenseCategoryBreakdown = Array.from(expenseByCategoryMap.values())
+    .sort((a, b) => b.amountCents - a.amountCents)
+    .map((c) => ({
+      category: c.category,
+      count: c.count,
+      amount: fromCents(c.amountCents),
+      taxAmount: fromCents(c.taxCents),
+      sharePercent:
+        allExpensesTotalCents > 0
+          ? Number(((c.amountCents / allExpensesTotalCents) * 100).toFixed(1))
+          : 0,
+    }));
+
+  // 9. SALES & PURCHASE SUMMARY
+  const salesPurchaseSummary = {
+    salesOrdersCount: ordersInRange.filter((o) => o.status !== 'cancelled').length,
+    salesOrdersTotal: fromCents(
+      ordersInRange
+        .filter((o) => o.status !== 'cancelled')
+        .reduce((s, o) => s + toCents(o.totalAmount), 0)
+    ),
+    quotationsCount: quotationsInRange.length,
+    quotationsTotal: fromCents(
+      quotationsInRange.reduce((s, q) => s + toCents(q.totalAmount), 0)
+    ),
+    invoicesCount: activeInvoices.length,
+    invoicesTotal: fromCents(invoicedGrossTotalCents),
+    purchaseOrdersCount: activePosInRange.length,
+    purchaseOrdersTotal: fromCents(
+      activePosInRange.reduce((s, po) => s + toCents(po.totalAmount), 0)
+    ),
+    goodsReceiptsCount: grnsInRange.length,
+    purchaseReturnsCount: returnsInRange.length,
+    purchaseReturnsTotalCredit: fromCents(
+      returnsInRange.reduce((s, r) => s + toCents(r.totalCreditAmount), 0)
+    ),
+  };
+
+  return {
+    filters: { startDate: startDate || null, endDate: endDate || null },
+    costingMethod: org?.costingMethod || 'WEIGHTED_AVERAGE',
+    currency: org?.currency || 'USD',
+    profitAndLoss: {
+      invoicedRevenueNet: fromCents(invoicedSubtotalCents),
+      directIncomeNet: fromCents(directIncomeNetCents),
+      totalOperatingRevenue: fromCents(totalOperatingRevenueCents),
+      costOfGoodsSold: fromCents(cogsCents),
+      grossProfit: fromCents(grossProfitCents),
+      grossMarginPercent,
+      operatingExpensesNet: fromCents(operatingExpensesNetCents),
+      operatingExpensesGross: fromCents(operatingExpensesGrossCents),
+      pendingExpensesAmount: fromCents(
+        pendingExpenses.reduce((s, e) => s + toCents(e.amount), 0)
+      ),
+      netProfit: fromCents(netProfitCents),
+      netMarginPercent,
+    },
+    cashFlow: {
+      customerPaymentsCollected: fromCents(customerPaymentsCollectedCents),
+      paidDirectIncomes: fromCents(paidDirectIncomesCents),
+      totalCashInflow: fromCents(totalCashInflowCents),
+      supplierPaymentsDisbursed: fromCents(supplierPaymentsDisbursedCents),
+      paidOperatingExpenses: fromCents(paidExpensesOutflowCents),
+      totalCashOutflow: fromCents(totalCashOutflowCents),
+      netCashFlow: fromCents(netCashFlowCents),
+      uncollectedInvoiceReceivables: fromCents(totalAccountsReceivableCents),
+    },
+    incomeVsExpense: {
+      totalIncomeRecognized: fromCents(invoicedGrossTotalCents + directIncomeGrossCents),
+      totalCashIncomeCollected: fromCents(totalCashInflowCents),
+      totalExpensesRecognized: fromCents(operatingExpensesGrossCents),
+      totalPurchasesBilled: fromCents(
+        activePosInRange.reduce((s, po) => s + toCents(po.totalAmount), 0)
+      ),
+      netOperatingSurplus: fromCents(
+        invoicedGrossTotalCents + directIncomeGrossCents - operatingExpensesGrossCents
+      ),
+    },
+    salesPurchaseSummary,
+    accountsReceivable: {
+      totalReceivable: fromCents(totalAccountsReceivableCents),
+      invoiceCount: outstandingInvoices.length,
+      invoices: outstandingInvoices,
+    },
+    accountsPayable: {
+      totalPayable: fromCents(totalAccountsPayableCents),
+      supplierCount: suppliersWithBalance.length,
+      suppliers: suppliersWithBalance,
+      unpaidPurchaseOrders,
+    },
+    taxSummary: {
+      outputInvoiceTax: fromCents(outputInvoiceTaxCents),
+      outputIncomeTax: fromCents(outputIncomeTaxCents),
+      totalOutputTax: fromCents(totalOutputTaxCents),
+      inputPurchaseTax: fromCents(inputPurchaseTaxCents),
+      inputExpenseTax: fromCents(inputExpenseTaxCents),
+      totalInputTax: fromCents(totalInputTaxCents),
+      netTaxPayable: fromCents(netTaxPayableCents),
+    },
+    inventoryValuation: {
+      costingMethod: org?.costingMethod || 'WEIGHTED_AVERAGE',
+      totalSkus: activeCatalog.length,
+      lowStockCount,
+      outOfStockCount,
+      totalValuationCost: fromCents(totalInventoryCostCents),
+      totalRetailValue: fromCents(totalInventoryRetailCents),
+      estimatedGrossMargin: fromCents(totalInventoryRetailCents - totalInventoryCostCents),
+      items: inventoryValuationItems,
+    },
+    topSellingProducts,
+    expenseCategoryBreakdown,
+    recentInventoryMovementsCount: allInventoryTx.length,
+  };
+}

@@ -1,0 +1,6 @@
+{
+  "name": "NEXORA BUSINESS AI",
+  "description": "Your Complete AI-Powered Business Operating System — Multi-tenant enterprise SaaS platform unifying CRM, sales, inventory, finance, HR, projects, automation, and AI insights.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

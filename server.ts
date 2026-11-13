@@ -2351,6 +2351,8 @@ export function createApp() {
         const access = await verifyTenantAccess(user.id, orgId, 'automation', 'view', req.devRequestedRoleSimulation);
         if (!access.allowed) return res.status(access.statusCode).json({ error: access.reason });
 
+        await recoverStaleWorkerJobs();
+        await processAutomationJobQueue({ organizationId: orgId, maxJobs: 10 });
         const bundle = await getAutomationDashboardBundle(orgId);
         res.json(bundle);
       } catch (error) {
@@ -3099,20 +3101,6 @@ export function createApp() {
 async function startServer() {
   const app = createApp();
   const PORT = Number(process.env.PORT || 3000);
-
-  // Background Automation Queue Worker & Stale Lock Recovery
-  if (process.env.NODE_ENV !== 'test') {
-    try {
-      await recoverStaleWorkerJobs();
-      setInterval(() => {
-        processAutomationJobQueue({ maxJobs: 20 }).catch((err) => {
-          console.error('Automation worker cycle error:', err);
-        });
-      }, 5000);
-    } catch (e) {
-      console.error('Failed to initialize automation worker loop:', e);
-    }
-  }
 
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');

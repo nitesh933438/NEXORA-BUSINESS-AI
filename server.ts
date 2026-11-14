@@ -71,8 +71,15 @@ import {
   projects,
   tasks,
   emailTemplates,
+  storageFiles,
 } from './src/db/schema.ts';
-import { and, asc, desc, eq } from 'drizzle-orm';
+import {
+  uploadOrganizationFile,
+  getOrganizationFileSignedUrl,
+  deleteOrganizationFile,
+  StorageError,
+} from './src/services/storage.ts';
+import { and, asc, desc, eq, isNull } from 'drizzle-orm';
 import crypto from 'crypto';
 import {
   handleWhatsAppWebhookWorkflow,
@@ -189,6 +196,8 @@ export function createApp() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    res.setHeader('X-XSS-Protection', '0');
     next();
   });
 
@@ -337,6 +346,177 @@ export function createApp() {
         });
       } catch (error) {
         handleControllerError(res, error, 'Failed to load workspace bundle.');
+      }
+    }
+  );
+
+  // --- Phase 3A: Production-Grade Persistent Object Storage (Cloudflare R2) ---
+
+  // 3a.1 Upload file
+  app.post(
+    '/api/organizations/:orgId/storage/upload',
+    mutationApiLimiter,
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const orgId = Number(req.params.orgId);
+        if (!orgId || Number.isNaN(orgId) || orgId <= 0) {
+          return res.status(400).json({ error: 'Invalid organization ID.' });
+        }
+
+        const uid = req.user!.uid;
+        const email = req.user!.email || 'user@nexora-os.io';
+        const user = await getOrCreateUser(uid, email);
+
+        const access = await verifyTenantAccess(
+          user.id,
+          orgId,
+          'overview',
+          'edit',
+          req.devRequestedRoleSimulation
+        );
+        if (!access.allowed) {
+          return res.status(access.statusCode).json({ error: access.reason });
+        }
+
+        const { filename, mimeType, base64Data } = req.body || {};
+        if (!filename || !mimeType || !base64Data) {
+          return res.status(400).json({ error: 'Missing filename, mimeType, or base64Data.' });
+        }
+
+        const buffer = Buffer.from(base64Data, 'base64');
+        const record = await uploadOrganizationFile({
+          organizationId: orgId,
+          userId: user.id,
+          buffer,
+          originalFilename: filename,
+          mimeType,
+        });
+
+        res.status(201).json({ file: record });
+      } catch (error: any) {
+        if (error instanceof StorageError) {
+          return res.status(error.statusCode).json({ error: error.message, code: error.code });
+        }
+        handleControllerError(res, error, 'Failed to upload file.');
+      }
+    }
+  );
+
+  // 3a.2 List organization files
+  app.get(
+    '/api/organizations/:orgId/storage/files',
+    generalApiLimiter,
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const orgId = Number(req.params.orgId);
+        if (!orgId || Number.isNaN(orgId) || orgId <= 0) {
+          return res.status(400).json({ error: 'Invalid organization ID.' });
+        }
+
+        const uid = req.user!.uid;
+        const email = req.user!.email || 'user@nexora-os.io';
+        const user = await getOrCreateUser(uid, email);
+
+        const access = await verifyTenantAccess(
+          user.id,
+          orgId,
+          'overview',
+          'view',
+          req.devRequestedRoleSimulation
+        );
+        if (!access.allowed) {
+          return res.status(access.statusCode).json({ error: access.reason });
+        }
+
+        const files = await db
+          .select()
+          .from(storageFiles)
+          .where(and(eq(storageFiles.organizationId, orgId), isNull(storageFiles.deletedAt)))
+          .orderBy(desc(storageFiles.createdAt));
+
+        res.json({ files });
+      } catch (error) {
+        handleControllerError(res, error, 'Failed to list organization files.');
+      }
+    }
+  );
+
+  // 3a.3 Get signed download URL
+  app.get(
+    '/api/organizations/:orgId/storage/download/:fileId',
+    generalApiLimiter,
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const orgId = Number(req.params.orgId);
+        const fileId = Number(req.params.fileId);
+        if (!orgId || !fileId || orgId <= 0 || fileId <= 0) {
+          return res.status(400).json({ error: 'Invalid organization ID or file ID.' });
+        }
+
+        const uid = req.user!.uid;
+        const email = req.user!.email || 'user@nexora-os.io';
+        const user = await getOrCreateUser(uid, email);
+
+        const access = await verifyTenantAccess(
+          user.id,
+          orgId,
+          'overview',
+          'view',
+          req.devRequestedRoleSimulation
+        );
+        if (!access.allowed) {
+          return res.status(access.statusCode).json({ error: access.reason });
+        }
+
+        const signedUrl = await getOrganizationFileSignedUrl(orgId, fileId);
+        res.json({ signedUrl });
+      } catch (error: any) {
+        if (error instanceof StorageError) {
+          return res.status(error.statusCode).json({ error: error.message, code: error.code });
+        }
+        handleControllerError(res, error, 'Failed to generate download URL.');
+      }
+    }
+  );
+
+  // 3a.4 Delete file
+  app.delete(
+    '/api/organizations/:orgId/storage/files/:fileId',
+    mutationApiLimiter,
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const orgId = Number(req.params.orgId);
+        const fileId = Number(req.params.fileId);
+        if (!orgId || !fileId || orgId <= 0 || fileId <= 0) {
+          return res.status(400).json({ error: 'Invalid organization ID or file ID.' });
+        }
+
+        const uid = req.user!.uid;
+        const email = req.user!.email || 'user@nexora-os.io';
+        const user = await getOrCreateUser(uid, email);
+
+        const access = await verifyTenantAccess(
+          user.id,
+          orgId,
+          'overview',
+          'edit',
+          req.devRequestedRoleSimulation
+        );
+        if (!access.allowed) {
+          return res.status(access.statusCode).json({ error: access.reason });
+        }
+
+        await deleteOrganizationFile(orgId, fileId);
+        res.json({ success: true });
+      } catch (error: any) {
+        if (error instanceof StorageError) {
+          return res.status(error.statusCode).json({ error: error.message, code: error.code });
+        }
+        handleControllerError(res, error, 'Failed to delete file.');
       }
     }
   );
@@ -1887,9 +2067,41 @@ export function createApp() {
           return res.status(400).json({ error: 'Organization ID and Message are required.' });
         }
 
+        let parsedConversationId: number | undefined;
+        if (conversationId !== undefined && conversationId !== null && conversationId !== '') {
+          const numConvId = Number(conversationId);
+          if (!Number.isSafeInteger(numConvId) || numConvId <= 0) {
+            return res.status(400).json({
+              error: 'Invalid conversation ID.',
+              code: 'INVALID_CONVERSATION_ID',
+            });
+          }
+          parsedConversationId = numConvId;
+        }
+
         const user = await getOrCreateUser(req.user!.uid, req.user!.email || 'user@nexora-os.io');
         const access = await verifyTenantAccess(user.id, orgId, 'ai-assistant', 'view', req.devRequestedRoleSimulation);
         if (!access.allowed) return res.status(access.statusCode).json({ error: access.reason });
+
+        if (parsedConversationId !== undefined) {
+          const [existingConv] = await db
+            .select({ id: aiConversations.id })
+            .from(aiConversations)
+            .where(
+              and(
+                eq(aiConversations.id, parsedConversationId),
+                eq(aiConversations.organizationId, orgId)
+              )
+            )
+            .limit(1);
+
+          if (!existingConv) {
+            return res.status(404).json({
+              error: 'AI conversation not found in this organization.',
+              code: 'CONVERSATION_NOT_FOUND',
+            });
+          }
+        }
 
         // Phase 8: Enforce Plan Quota on AI Requests
         const quotaCheck = await checkFeatureEntitlementAndQuota(orgId, 'ai_assistant_full', 'ai_requests');
@@ -1909,7 +2121,7 @@ export function createApp() {
           user.id,
           process.env.GEMINI_API_KEY || '',
           message,
-          conversationId ? Number(conversationId) : undefined
+          parsedConversationId
         );
 
         // Meter usage
@@ -1958,14 +2170,39 @@ export function createApp() {
       try {
         const orgId = Number(req.params.orgId);
         const convId = Number(req.params.convId);
+        if (!Number.isSafeInteger(convId) || convId <= 0) {
+          return res.status(400).json({
+            error: 'Invalid conversation ID.',
+            code: 'INVALID_CONVERSATION_ID',
+          });
+        }
+
         const user = await getOrCreateUser(req.user!.uid, req.user!.email || 'user@nexora-os.io');
         const access = await verifyTenantAccess(user.id, orgId, 'ai-assistant', 'view', req.devRequestedRoleSimulation);
         if (!access.allowed) return res.status(access.statusCode).json({ error: access.reason });
 
+        const [conversation] = await db
+          .select({ id: aiConversations.id })
+          .from(aiConversations)
+          .where(
+            and(
+              eq(aiConversations.id, convId),
+              eq(aiConversations.organizationId, orgId)
+            )
+          )
+          .limit(1);
+
+        if (!conversation) {
+          return res.status(404).json({
+            error: 'AI conversation not found in this organization.',
+            code: 'CONVERSATION_NOT_FOUND',
+          });
+        }
+
         const msgs = await db
           .select()
           .from(aiMessages)
-          .where(eq(aiMessages.conversationId, convId))
+          .where(eq(aiMessages.conversationId, conversation.id))
           .orderBy(asc(aiMessages.createdAt));
 
         res.json({ messages: msgs });
@@ -2236,14 +2473,39 @@ export function createApp() {
       try {
         const orgId = Number(req.params.orgId);
         const convId = Number(req.params.convId);
+        if (!Number.isSafeInteger(convId) || convId <= 0) {
+          return res.status(400).json({
+            error: 'Invalid conversation ID.',
+            code: 'INVALID_CONVERSATION_ID',
+          });
+        }
+
         const user = await getOrCreateUser(req.user!.uid, req.user!.email || 'user@nexora-os.io');
         const access = await verifyTenantAccess(user.id, orgId, 'whatsapp', 'view', req.devRequestedRoleSimulation);
         if (!access.allowed) return res.status(access.statusCode).json({ error: access.reason });
 
+        const [conversation] = await db
+          .select({ id: conversations.id })
+          .from(conversations)
+          .where(
+            and(
+              eq(conversations.id, convId),
+              eq(conversations.organizationId, orgId)
+            )
+          )
+          .limit(1);
+
+        if (!conversation) {
+          return res.status(404).json({
+            error: 'Conversation not found in this organization.',
+            code: 'CONVERSATION_NOT_FOUND',
+          });
+        }
+
         const msgs = await db
           .select()
           .from(conversationMessages)
-          .where(eq(conversationMessages.conversationId, convId))
+          .where(eq(conversationMessages.conversationId, conversation.id))
           .orderBy(asc(conversationMessages.createdAt));
 
         res.json({ messages: msgs });
@@ -2251,7 +2513,7 @@ export function createApp() {
         handleControllerError(res, error, 'Failed to fetch messages.');
       }
     }
-   );
+  );
  
   app.post(
     '/api/organizations/:orgId/conversations/:convId/messages',

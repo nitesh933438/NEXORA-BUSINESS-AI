@@ -162,7 +162,7 @@ export const AttendanceModuleView: React.FC = () => {
           </span>
           <button
             onClick={() => setActiveTab('shifts')}
-            className="p-2 rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-violet-600 cursor-pointer"
+            className="p-2 rounded-lg nx-surface bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-500 hover:text-violet-600 cursor-pointer"
           >
             <Settings className="w-4 h-4" />
           </button>
@@ -183,7 +183,7 @@ export const AttendanceModuleView: React.FC = () => {
             className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
               activeTab === tab.id
                 ? 'bg-violet-600 text-white'
-                : 'bg-white dark:bg-[#111827] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-violet-500/40'
+                : 'nx-surface bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-violet-500/40'
             }`}
           >
             <tab.icon className="w-3.5 h-3.5" />
@@ -208,25 +208,25 @@ export const AttendanceModuleView: React.FC = () => {
         <div className="space-y-6">
           {/* Quick Stats */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
+            <div className="p-4 rounded-xl nx-surface bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase mb-1">Total Workforce</div>
               <div className="text-xl font-display font-bold text-slate-900 dark:text-white">{employees.length} Employees</div>
             </div>
-            <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
+            <div className="p-4 rounded-xl nx-surface bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               <div className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400 uppercase mb-1">Present Today</div>
               <div className="text-xl font-display font-bold text-slate-900 dark:text-white">{todayAttendance.length} Checked-In</div>
             </div>
-            <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
+            <div className="p-4 rounded-xl nx-surface bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               <div className="text-[11px] font-bold text-rose-600 dark:text-rose-400 uppercase mb-1">Absent / Late</div>
               <div className="text-xl font-display font-bold text-slate-900 dark:text-white">{Math.max(0, employees.length - todayAttendance.length)} Pending</div>
             </div>
-            <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
+            <div className="p-4 rounded-xl nx-surface bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
               <div className="text-[11px] font-bold text-violet-600 dark:text-violet-400 uppercase mb-1">On Leave</div>
               <div className="text-xl font-display font-bold text-slate-900 dark:text-white">{approvedLeavesCount} Approved</div>
             </div>
           </div>
 
-          <div className="bg-white dark:bg-[#111827] rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm">
+          <div className="nx-surface bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm">
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
               <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">Employee Check-in Ledger · {todayStr}</h2>
             </div>
@@ -320,7 +320,7 @@ export const AttendanceModuleView: React.FC = () => {
 
       {/* Attendance Ledger History View */}
       {activeTab === 'history' && (
-        <div className="bg-white dark:bg-[#111827] rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm">
+        <div className="nx-surface bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden shadow-sm">
           <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
             <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">Historical Attendance Ledger ({attendance.length} Records)</h2>
           </div>
@@ -387,7 +387,7 @@ export const AttendanceModuleView: React.FC = () => {
           {showLeaveModal && (
             <form
               onSubmit={handleApplyLeave}
-              className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-violet-500/30 shadow-sm space-y-4"
+              className="p-5 rounded-xl nx-surface bg-white dark:bg-slate-900 border border-violet-500/30 shadow-sm space-y-4"
             >
               <div className="flex items-center justify-between">
                 <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">Submit Leave Application</h3>
@@ -470,13 +470,13 @@ export const AttendanceModuleView: React.FC = () => {
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <div className="lg:col-span-2 space-y-4">
               {leaveApplications.length === 0 ? (
-                <div className="p-12 text-center bg-white dark:bg-[#111827] rounded-xl border border-dashed border-slate-300 dark:border-slate-800">
+                <div className="p-12 text-center nx-surface bg-white dark:bg-slate-900 rounded-xl border border-dashed border-slate-300 dark:border-slate-800">
                   <Coffee className="w-8 h-8 text-slate-400 mx-auto mb-3" />
                   <p className="text-sm font-medium text-slate-600 dark:text-slate-400">No active leave applications found.</p>
                 </div>
               ) : (
                 leaveApplications.map((app: any) => (
-                  <div key={app.id} className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 shadow-sm flex items-center justify-between gap-4 hover:border-violet-500/20 transition-all">
+                  <div key={app.id} className="p-5 rounded-xl nx-surface bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm flex items-center justify-between gap-4 hover:border-violet-500/20 transition-all">
                     <div className="flex items-center gap-4 min-w-0">
                       <div className="w-10 h-10 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center shrink-0">
                         <Calendar className="w-5 h-5 text-violet-500" />
@@ -545,7 +545,7 @@ export const AttendanceModuleView: React.FC = () => {
                 </div>
               </div>
 
-              <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
+              <div className="p-5 rounded-xl nx-surface bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                 <h3 className="font-display text-xs font-bold text-slate-500 uppercase tracking-widest mb-4">Org Leave Policy</h3>
                 <ul className="space-y-3">
                   <li className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-400">
@@ -567,12 +567,12 @@ export const AttendanceModuleView: React.FC = () => {
       {activeTab === 'shifts' && (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {shifts.length === 0 ? (
-            <div className="col-span-3 p-8 text-center bg-white dark:bg-[#111827] rounded-xl border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
+            <div className="col-span-3 p-8 text-center nx-surface bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 text-xs text-slate-500">
               Standard Corporate Shift (09:00 – 18:00) active across organization.
             </div>
           ) : (
             shifts.map((shift: any) => (
-              <div key={shift.id} className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
+              <div key={shift.id} className="p-5 rounded-xl nx-surface bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                 <div className="font-display font-bold text-sm text-slate-900 dark:text-white">{shift.name}</div>
                 <div className="text-xs font-mono text-violet-600 mt-1">{shift.startTime} – {shift.endTime}</div>
                 <div className="text-[11px] text-slate-500 mt-2">Grace Period: {shift.gracePeriodMins || 15} mins</div>

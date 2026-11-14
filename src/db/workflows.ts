@@ -214,7 +214,9 @@ export async function upsertCustomerWorkflow(
   const isArchived = Boolean(payload.isArchived || status === 'archived');
   const lifetimeValue = validatePositiveAmount(payload.lifetimeValue ?? 0, 'Lifetime value', true);
 
-  return await db.transaction(async (tx) => {
+  let createdForEvent: typeof customers.$inferSelect | null = null;
+
+  const customerResult = await db.transaction(async (tx) => {
     // Duplicate Customer Detection within the same organization
     const existingWithEmail = await tx
       .select()
@@ -305,24 +307,30 @@ export async function upsertCustomerWorkflow(
         metadataJson: JSON.stringify({ name, email, company, taxId }),
       });
 
-      // Dispatch Phase 7 Business Event: customer.created
-      publishBusinessEvent({
-        organizationId,
-        eventType: 'customer.created',
-        sourceId: created.id,
-        payload: {
-          id: created.id,
-          name: created.name,
-          email: created.email,
-          company: created.company,
-          phone: created.phone,
-          entityType: 'customer',
-        },
-      }).catch((e) => console.error('Failed to dispatch customer.created event:', e));
-
+      createdForEvent = created;
       return created;
     }
   });
+
+  if (createdForEvent) {
+    const created = createdForEvent as typeof customers.$inferSelect;
+    // Dispatch Phase 7 Business Event after transaction commits so root db queries do not run inside tx
+    publishBusinessEvent({
+      organizationId,
+      eventType: 'customer.created',
+      sourceId: created.id,
+      payload: {
+        id: created.id,
+        name: created.name,
+        email: created.email,
+        company: created.company,
+        phone: created.phone,
+        entityType: 'customer',
+      },
+    }).catch((e) => console.error('Failed to dispatch customer.created event:', e));
+  }
+
+  return customerResult;
 }
 
 export async function getCustomerProfile360(organizationId: number, customerId: number) {
@@ -1234,13 +1242,14 @@ export async function updateSalesOrderStatusWorkflow(
       }),
     });
 
-    // Send notification about status update
+    // Send notification about status update using the open transaction handle
     await sendSystemNotificationWorkflow(
       organizationId,
       actorUserId,
       'Order Status Updated',
       `Order ${order.orderNumber} is now ${newStatus.toUpperCase()}.`,
-      'sales_order'
+      'sales_order',
+      tx
     );
 
     return updated;
@@ -1896,13 +1905,14 @@ export async function recordInvoicePaymentWorkflow(
       }),
     });
 
-    // Send notification about payment
+    // Send notification about payment using the open transaction handle
     await sendSystemNotificationWorkflow(
       organizationId,
       actorUserId,
       'Payment Received',
       `Received ${paymentAmount.toFixed(2)} for Invoice ${inv.invoiceNumber}. Status: ${newStatus.toUpperCase()}.`,
-      'invoice'
+      'invoice',
+      tx
     );
 
     return {

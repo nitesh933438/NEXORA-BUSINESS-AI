@@ -21,10 +21,12 @@ import {
 } from '../src/db/schema.ts';
 import {
   checkFeatureEntitlementAndQuota,
+  ensureDefaultSaaSPlansSeeded,
   getCurrentPeriodKey,
   recordUsageMetricWorkflow,
 } from '../src/db/phase8BillingWorkflows.ts';
 import { razorpayProvider } from '../src/services/paymentProvider.ts';
+import { createOrganizationForUser } from '../src/db/repository.ts';
 import { and, eq } from 'drizzle-orm';
 
 let server: Server;
@@ -559,9 +561,229 @@ test('Phase 8 - 12: Super Admin can process refund and record audit log', async 
   }
 });
 
+test('Phase 8 - 13 (SEC-01): Missing plans and empty feature lists fail closed while preserving verified Free-plan entitlements and quotas', async () => {
+  // 1. Missing plan row for Org B must deny paid features ('custom_webhooks', 'ai_assistant_full')
+  const restrictedPaid = await checkFeatureEntitlementAndQuota(orgBId, 'custom_webhooks');
+  assert.equal(restrictedPaid.allowed, false);
+  assert.equal(restrictedPaid.code, 'PLAN_UPGRADE_REQUIRED');
+
+  // 2. Verified Free-plan features ('crm_basic', 'invoicing', 'tasks') are allowed within Free quotas
+  const freeAllowed = await checkFeatureEntitlementAndQuota(orgBId, 'crm_basic');
+  assert.equal(freeAllowed.allowed, true);
+
+  // 3. A plan with an empty features list ('[]') must deny feature access
+  const [emptyFeaturePlan] = await db
+    .insert(saasPlans)
+    .values({
+      key: `empty-plan-${Date.now()}`,
+      name: `Empty Plan ${Date.now()}`,
+      monthlyPrice: '499.00',
+      annualPrice: '4990.00',
+      currency: 'INR',
+      featuresJson: '[]',
+      isActive: true,
+      isPublic: false,
+    })
+    .returning();
+
+  const [subB] = await db
+    .insert(subscriptions)
+    .values({
+      organizationId: orgBId,
+      planId: emptyFeaturePlan.id,
+      planName: emptyFeaturePlan.name,
+      billingCycle: 'monthly',
+      status: 'active',
+      amount: '499.00',
+      currency: 'INR',
+      renewsAt: new Date(Date.now() + 86400000 * 30).toISOString(),
+    })
+    .onConflictDoUpdate({
+      target: subscriptions.organizationId,
+      set: {
+        planId: emptyFeaturePlan.id,
+        planName: emptyFeaturePlan.name,
+        status: 'active',
+      },
+    })
+    .returning();
+
+  try {
+    const emptyPlanCheck = await checkFeatureEntitlementAndQuota(orgBId, 'crm_basic');
+    assert.equal(emptyPlanCheck.allowed, false);
+    assert.equal(emptyPlanCheck.code, 'PLAN_UPGRADE_REQUIRED');
+  } finally {
+    await db.delete(subscriptions).where(eq(subscriptions.id, subB.id));
+    await db.delete(saasPlans).where(eq(saasPlans.id, emptyFeaturePlan.id));
+  }
+
+  // 4. Exceeding Free-plan quota on a verified Free feature is blocked with QUOTA_EXCEEDED
+  await recordUsageMetricWorkflow(orgBId, {
+    metric: 'marketing_campaigns',
+    quantity: 3,
+  });
+  const quotaExceededCheck = await checkFeatureEntitlementAndQuota(
+    orgBId,
+    'tasks',
+    'marketing_campaigns'
+  );
+  assert.equal(quotaExceededCheck.allowed, false);
+  assert.equal(quotaExceededCheck.code, 'QUOTA_EXCEEDED');
+  assert.equal(quotaExceededCheck.quota, 2);
+});
+
+test('Phase 8 - 14: Idempotent plan seeding preserves plan IDs and custom modifications', async () => {
+  await ensureDefaultSaaSPlansSeeded();
+  const plans = await db.select().from(saasPlans);
+  const starter = plans.find((p) => p.key === 'starter');
+  assert.ok(starter);
+  const originalId = starter.id;
+
+  // Run seeding again
+  await ensureDefaultSaaSPlansSeeded();
+  const plansAfter = await db.select().from(saasPlans);
+  const starterAfter = plansAfter.find((p) => p.key === 'starter');
+  assert.equal(starterAfter?.id, originalId);
+});
+
+test('Phase 8 - 15: Duplicate trial prevention and inactive plan rejection', async () => {
+  // Org A already started a trial or subscription; trying to start another trial should fail with 400
+  const res = await fetch(`${baseUrl}/api/organizations/${orgAId}/billing/trial`, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer token-owner-a',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ planKey: 'starter' }),
+  });
+  assert.equal(res.status, 400);
+  const data = await res.json();
+  assert.equal(data.code, 'ALREADY_TRIALING');
+
+  // Requesting an inactive or non-existent plan should fail with 404
+  const resNotfound = await fetch(`${baseUrl}/api/organizations/${orgBId}/billing/trial`, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer token-owner-b',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ planKey: 'non-existent-plan' }),
+  });
+  assert.equal(resNotfound.status, 404);
+});
+
+test('Phase 8 - 16: Immediate cancellation and missing subscription handling', async () => {
+  // Create an org with no subscription record
+  const timestamp = Date.now();
+  const [newOrg] = await db
+    .insert(organizations)
+    .values({ name: `NoSub Org ${timestamp}`, slug: `nosub-${timestamp}`, currency: 'INR' })
+    .returning();
+  await db.insert(organizationMemberships).values({
+    organizationId: newOrg.id,
+    userId: userBId,
+    role: 'owner',
+    status: 'active',
+  });
+
+  // Attempting to cancel when subscription is missing should return 404
+  const cancelRes = await fetch(`${baseUrl}/api/organizations/${newOrg.id}/billing/cancel`, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer token-owner-b',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ atPeriodEnd: false }),
+  });
+  assert.equal(cancelRes.status, 404);
+
+  // Clean up newOrg
+  await db.delete(subscriptions).where(eq(subscriptions.organizationId, newOrg.id));
+  await db.delete(organizationMemberships).where(eq(organizationMemberships.organizationId, newOrg.id));
+  await db.delete(organizations).where(eq(organizations.id, newOrg.id));
+});
+
+test('Phase 8 - 17: Duplicate payment ID replay protection', async () => {
+  // Create checkout order
+  const checkoutRes = await fetch(`${baseUrl}/api/organizations/${orgBId}/billing/checkout`, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer token-owner-b',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ planKey: 'starter', billingCycle: 'monthly', provider: 'razorpay' }),
+  });
+  assert.equal(checkoutRes.status, 200);
+  const checkout = await checkoutRes.json();
+
+  const paymentId = `pay_replay_${Date.now()}`;
+  const sig = razorpayProvider.generateSandboxSignature(checkout.orderId, paymentId);
+
+  // First verification succeeds
+  const v1 = await fetch(`${baseUrl}/api/organizations/${orgBId}/billing/verify-payment`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer token-owner-b', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      transactionId: checkout.transactionId,
+      providerOrderId: checkout.orderId,
+      providerPaymentId: paymentId,
+      providerSignature: sig,
+    }),
+  });
+  assert.equal(v1.status, 200);
+
+  // Second verification with same paymentId should fail with 409 DUPLICATE_PAYMENT_ID
+  const checkoutRes2 = await fetch(`${baseUrl}/api/organizations/${orgBId}/billing/checkout`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer token-owner-b', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ planKey: 'starter', billingCycle: 'monthly', provider: 'razorpay' }),
+  });
+  const checkout2 = await checkoutRes2.json();
+
+  const v2 = await fetch(`${baseUrl}/api/organizations/${orgBId}/billing/verify-payment`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer token-owner-b', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      transactionId: checkout2.transactionId,
+      providerOrderId: checkout2.orderId,
+      providerPaymentId: paymentId, // reused paymentId!
+      providerSignature: sig,
+    }),
+  });
+  assert.equal(v2.status, 409);
+  const v2Data = await v2.json();
+  assert.equal(v2Data.code, 'DUPLICATE_PAYMENT_ID');
+});
+
+test('Phase 8 - 18: Organization creation assigns default Free plan correctly', async () => {
+  const orgName = `Created Org Free ${Date.now()}`;
+  const createdOrg = await createOrganizationForUser(userAId, TEST_TOKENS['token-owner-a'].email, {
+    name: orgName,
+    industry: 'Retail',
+    currency: 'INR',
+    timezone: 'UTC',
+  });
+  assert.ok(createdOrg.id > 0);
+
+  const [sub] = await db
+    .select()
+    .from(subscriptions)
+    .where(eq(subscriptions.organizationId, createdOrg.id));
+  assert.ok(sub);
+  assert.equal(sub.planName, 'Free');
+  assert.equal(sub.amount, '0.00');
+  assert.equal(sub.status, 'active');
+
+  // Clean up
+  await db.delete(subscriptions).where(eq(subscriptions.organizationId, createdOrg.id));
+  await db.delete(organizationMemberships).where(eq(organizationMemberships.organizationId, createdOrg.id));
+  await db.delete(organizations).where(eq(organizations.id, createdOrg.id));
+});
+
 after(async () => {
   if (server) {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
 

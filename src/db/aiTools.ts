@@ -13,6 +13,8 @@ import {
   marketingSegments,
   conversations,
   conversationMessages,
+  orders,
+  orderItems,
 } from './schema.ts';
 
 /**
@@ -80,10 +82,14 @@ export async function getTopSellingProducts(organizationId: number, limit = 5) {
       sku: products.sku,
       unitPrice: products.unitPrice,
       stockQuantity: products.stockQuantity,
+      unitsSold: sum(orderItems.quantity),
     })
     .from(products)
+    .leftJoin(orderItems, eq(products.id, orderItems.productId))
+    .leftJoin(orders, and(eq(orderItems.orderId, orders.id), sql`${orders.status} != 'cancelled'`))
     .where(and(eq(products.organizationId, organizationId), eq(products.isArchived, false)))
-    .orderBy(desc(products.stockQuantity))
+    .groupBy(products.id)
+    .orderBy(desc(sum(orderItems.quantity)), desc(products.stockQuantity))
     .limit(limit);
 
   return result;

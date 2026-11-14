@@ -3,14 +3,118 @@
 
 @layer base {
   :root {
+    /* Typography Tokens */
     --font-sans: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
     --font-display: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    /* Surface & Background Tokens (Light Mode) */
+    --bg-page: #f8fafc;
+    --bg-surface: #ffffff;
+    --bg-elevated: #f8fafc;
+    --bg-muted: #f1f5f9;
+    --bg-sidebar: #ffffff;
+    --bg-header: rgba(255, 255, 255, 0.90);
+
+    /* Text Hierarchy Tokens (Light Mode) */
+    --text-primary: #0f172a;
+    --text-secondary: #475569;
+    --text-muted: #64748b;
+
+    /* Border & Divider Tokens (Light Mode) */
+    --border-default: #e2e8f0;
+    --border-subtle: #f1f5f9;
+
+    /* Action Tokens (Light Mode) */
+    --action-primary: #7c3aed;
+    --action-primary-hover: #6d28d9;
+    --action-primary-fg: #ffffff;
+    --action-secondary-bg: #f1f5f9;
+    --action-secondary-fg: #334155;
+
+    /* Semantic State Tokens (Light Mode) */
+    --status-success-fg: #059669;
+    --status-success-bg: rgba(16, 185, 129, 0.10);
+    --status-warning-fg: #d97706;
+    --status-warning-bg: rgba(245, 158, 11, 0.10);
+    --status-error-fg: #e11d48;
+    --status-error-bg: rgba(244, 63, 94, 0.10);
+    --status-info-fg: #0284c7;
+    --status-info-bg: rgba(14, 165, 233, 0.10);
+
+    /* Focus Ring Token */
+    --focus-ring: rgba(124, 58, 237, 0.55);
+
+    /* Spacing, Radius & Elevation Tokens */
+    --space-unit: 0.25rem;
+    --radius-sm: 0.375rem;
+    --radius-md: 0.5rem;
+    --radius-lg: 0.75rem;
+    --radius-xl: 1rem;
+    --shadow-surface: 0 1px 2px 0 rgba(15, 23, 42, 0.05);
+    --shadow-elevated: 0 10px 25px -5px rgba(15, 23, 42, 0.10), 0 8px 10px -6px rgba(15, 23, 42, 0.06);
+
+    color-scheme: light;
+  }
+
+  .dark {
+    /* Surface & Background Tokens (Dark Mode) */
+    --bg-page: #0B0F19;
+    --bg-surface: #0f172a;
+    --bg-elevated: #020617;
+    --bg-muted: #1e293b;
+    --bg-sidebar: #0f172a;
+    --bg-header: rgba(15, 23, 42, 0.90);
+
+    /* Text Hierarchy Tokens (Dark Mode) */
+    --text-primary: #f1f5f9;
+    --text-secondary: #94a3b8;
+    --text-muted: #64748b;
+
+    /* Border & Divider Tokens (Dark Mode) */
+    --border-default: #1e293b;
+    --border-subtle: rgba(30, 41, 59, 0.70);
+
+    /* Action Tokens (Dark Mode) */
+    --action-primary: #7c3aed;
+    --action-primary-hover: #8b5cf6;
+    --action-primary-fg: #ffffff;
+    --action-secondary-bg: #1e293b;
+    --action-secondary-fg: #e2e8f0;
+
+    /* Semantic State Tokens (Dark Mode) */
+    --status-success-fg: #34d399;
+    --status-success-bg: rgba(16, 185, 129, 0.14);
+    --status-warning-fg: #fbbf24;
+    --status-warning-bg: rgba(245, 158, 11, 0.14);
+    --status-error-fg: #fb7185;
+    --status-error-bg: rgba(244, 63, 94, 0.14);
+    --status-info-fg: #38bdf8;
+    --status-info-bg: rgba(14, 165, 233, 0.14);
+
+    /* Focus Ring Token */
+    --focus-ring: rgba(139, 92, 246, 0.65);
+
+    /* Elevation Tokens (Dark Mode) */
+    --shadow-surface: 0 1px 2px 0 rgba(0, 0, 0, 0.40);
+    --shadow-elevated: 0 10px 25px -5px rgba(0, 0, 0, 0.55), 0 8px 10px -6px rgba(0, 0, 0, 0.40);
+
+    color-scheme: dark;
+  }
+
+  html {
+    scroll-behavior: smooth;
+    -webkit-text-size-adjust: 100%;
+    background-color: var(--bg-page);
+    color: var(--text-primary);
   }
 
   body {
     font-family: var(--font-sans);
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    overflow-x: hidden;
+    background-color: var(--bg-page);
+    color: var(--text-primary);
   }
 
   h1, h2, h3, h4, .font-display {
@@ -21,6 +125,162 @@
     font-family: var(--font-mono);
     font-variant-numeric: tabular-nums;
   }
+
+  button, a {
+    touch-action: manipulation;
+  }
+
+  /* Scoped press feedback: only compact interactive buttons scale on active press;
+     excludes full-width layout/navigation buttons (.w-full), tabs, and table controls. */
+  button:not(.w-full):not([role="tab"]):not([data-no-press]):active:not(:disabled),
+  .nx-btn-press:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+
+  /* Ensure native select dropdown options remain readable across Windows/Linux/macOS in Light & Dark modes */
+  select option {
+    background-color: var(--bg-surface);
+    color: var(--text-primary);
+  }
+}
+
+/* Unlayered accessible keyboard focus ring so utility-layer `focus:outline-none` does not suppress keyboard focus visibility */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[role="button"]:focus-visible,
+[role="radio"]:focus-visible,
+[role="tab"]:focus-visible {
+  outline: 2px solid var(--focus-ring) !important;
+  outline-offset: 2px;
+}
+
+/* Semantic Design Token Surface & Control Utilities */
+.nx-page {
+  background-color: var(--bg-page);
+  color: var(--text-primary);
+}
+
+.nx-surface {
+  background-color: var(--bg-surface);
+  border-color: var(--border-default);
+  box-shadow: var(--shadow-surface);
+}
+
+.nx-sidebar {
+  background-color: var(--bg-sidebar);
+  border-color: var(--border-default);
+}
+
+.nx-header {
+  background-color: var(--bg-header);
+  border-color: var(--border-default);
+}
+
+.nx-elevated {
+  background-color: var(--bg-elevated);
+  border-color: var(--border-default);
+  box-shadow: var(--shadow-elevated);
+}
+
+.nx-muted {
+  background-color: var(--bg-muted);
+}
+
+.nx-text-secondary {
+  color: var(--text-secondary);
+}
+
+.nx-text-muted {
+  color: var(--text-muted);
+}
+
+.nx-border-subtle {
+  border-color: var(--border-subtle);
+}
+
+.nx-input,
+.nx-select {
+  background-color: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+  border-radius: var(--radius-md);
+}
+
+.nx-btn-primary {
+  background-color: var(--action-primary);
+  color: var(--action-primary-fg);
+  border-radius: var(--radius-md);
+}
+
+.nx-btn-primary:hover:not(:disabled) {
+  background-color: var(--action-primary-hover);
+}
+
+.nx-btn-secondary {
+  background-color: var(--action-secondary-bg);
+  color: var(--action-secondary-fg);
+  border-radius: var(--radius-md);
+}
+
+.nx-badge-success {
+  color: var(--status-success-fg);
+  background-color: var(--status-success-bg);
+}
+
+.nx-badge-warning {
+  color: var(--status-warning-fg);
+  background-color: var(--status-warning-bg);
+}
+
+.nx-badge-error {
+  color: var(--status-error-fg);
+  background-color: var(--status-error-bg);
+}
+
+.nx-badge-info {
+  color: var(--status-info-fg);
+  background-color: var(--status-info-bg);
+}
+
+/* Safe-Area & Touch Target Utilities for Mobile/Tablet Shell */
+.nx-safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.nx-safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.nx-safe-x {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+.nx-touch-target {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+/* Custom Responsive Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.3);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.5);
 }
 
 @keyframes nexora-page-enter {

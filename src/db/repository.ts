@@ -60,10 +60,12 @@ import {
   contactConsents,
   emailTemplates,
   notificationPreferences,
+  saasPlans,
 } from './schema.ts';
 import { AppSecurityError, validateOrganizationInput, validateOrgSettingsInput, validateRecordPayload } from '../lib/validation.ts';
 import { logSecurityEvent } from '../lib/securityLogger.ts';
 import { isDevRoleSimulationEnabled } from '../middleware/auth.ts';
+import { ensureDefaultSaaSPlansSeeded } from './phase8BillingWorkflows.ts';
 
 export type RoleType = 'owner' | 'admin' | 'manager' | 'employee';
 
@@ -252,7 +254,21 @@ export async function createOrganizationForUser(
   const validated = validateOrganizationInput(rawInput);
 
   try {
+    await ensureDefaultSaaSPlansSeeded();
+
     return await db.transaction(async (tx) => {
+      const [freePlan] = await tx
+        .select()
+        .from(saasPlans)
+        .where(eq(saasPlans.key, 'free'))
+        .limit(1);
+
+      const defaultPlanName = freePlan ? freePlan.name : 'Free';
+      const defaultCurrency = freePlan ? freePlan.currency : 'INR';
+      const now = new Date();
+      const renewsDate = new Date(now);
+      renewsDate.setFullYear(renewsDate.getFullYear() + 1);
+
       const cleanSlug =
         validated.name
           .toLowerCase()
@@ -270,7 +286,7 @@ export async function createOrganizationForUser(
           industry: validated.industry,
           currency: validated.currency,
           timezone: validated.timezone,
-          tier: validated.tier,
+          tier: defaultPlanName,
         })
         .returning();
 
@@ -287,14 +303,30 @@ export async function createOrganizationForUser(
         .values(permissionRows)
         .onConflictDoNothing();
 
-      await tx.insert(subscriptions).values({
-        organizationId: org.id,
-        planName: validated.tier,
-        billingCycle: 'annual',
-        status: 'active',
-        amount: validated.authoritativeAmount,
-        renewsAt: '2027-11-12',
-      });
+      await tx
+        .insert(subscriptions)
+        .values({
+          organizationId: org.id,
+          planId: freePlan ? freePlan.id : null,
+          planName: defaultPlanName,
+          billingCycle: 'annual',
+          status: 'active',
+          amount: '0.00',
+          currency: defaultCurrency,
+          currentPeriodStart: now,
+          currentPeriodEnd: renewsDate,
+          renewsAt: renewsDate.toISOString(),
+        })
+        .onConflictDoUpdate({
+          target: subscriptions.organizationId,
+          set: {
+            planId: freePlan ? freePlan.id : null,
+            planName: defaultPlanName,
+            status: 'active',
+            amount: '0.00',
+            updatedAt: now,
+          },
+        });
 
       await tx.insert(notifications).values({
         organizationId: org.id,
@@ -677,7 +709,8 @@ export async function getWorkspaceBundle(organizationId: number) {
         .select()
         .from(inventoryTransactions)
         .where(eq(inventoryTransactions.organizationId, organizationId))
-        .orderBy(desc(inventoryTransactions.createdAt)),
+        .orderBy(desc(inventoryTransactions.createdAt))
+        .limit(500),
       db
         .select()
         .from(suppliers)
@@ -811,7 +844,8 @@ export async function getWorkspaceBundle(organizationId: number) {
       db
         .select()
         .from(tasks)
-        .where(eq(tasks.organizationId, organizationId)),
+        .where(eq(tasks.organizationId, organizationId))
+        .limit(1000),
       db
         .select({
           id: taskComments.id,

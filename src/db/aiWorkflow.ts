@@ -3,6 +3,7 @@ import { db } from './index.ts';
 import { aiConversations, aiMessages } from './schema.ts';
 import { eq, and, asc, desc } from 'drizzle-orm';
 import * as aiTools from './aiTools.ts';
+import { AppSecurityError } from '../lib/validation.ts';
 
 // Keep the model configurable so model lifecycle changes do not require a code release.
 const MODEL_NAME = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
@@ -119,18 +120,42 @@ export async function processAiChat(
   message: string,
   conversationId?: number
 ) {
-  const ai = new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  if (!Number.isSafeInteger(organizationId) || organizationId <= 0) {
+    throw new AppSecurityError(400, 'INVALID_ORG_ID', 'Invalid organization ID.');
+  }
 
-  // 1. Ensure conversation exists
+  // 1. Validate or create organization-scoped conversation BEFORE reading history or invoking AI
   let targetConvId = conversationId;
-  if (!targetConvId) {
+  if (targetConvId !== undefined && targetConvId !== null) {
+    const parsedId = Number(targetConvId);
+    if (!Number.isSafeInteger(parsedId) || parsedId <= 0) {
+      throw new AppSecurityError(
+        400,
+        'INVALID_CONVERSATION_ID',
+        'Invalid conversation ID.'
+      );
+    }
+
+    const [existingConv] = await db
+      .select({ id: aiConversations.id })
+      .from(aiConversations)
+      .where(
+        and(
+          eq(aiConversations.id, parsedId),
+          eq(aiConversations.organizationId, organizationId)
+        )
+      )
+      .limit(1);
+
+    if (!existingConv) {
+      throw new AppSecurityError(
+        404,
+        'CONVERSATION_NOT_FOUND',
+        'AI conversation not found in this organization.'
+      );
+    }
+    targetConvId = existingConv.id;
+  } else {
     const [newConv] = await db
       .insert(aiConversations)
       .values({
@@ -142,7 +167,16 @@ export async function processAiChat(
     targetConvId = newConv.id;
   }
 
-  // 2. Fetch history
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+
+  // 2. Fetch history for verified organization conversation
   const history = await db
     .select()
     .from(aiMessages)
@@ -232,10 +266,16 @@ export async function processAiChat(
     });
   }
 
-  // Update conversation title if it was "New Conversation" or placeholder
-  await db.update(aiConversations)
+  // Update conversation timestamp scoped to both id and organizationId
+  await db
+    .update(aiConversations)
     .set({ updatedAt: new Date() })
-    .where(eq(aiConversations.id, targetConvId));
+    .where(
+      and(
+        eq(aiConversations.id, targetConvId),
+        eq(aiConversations.organizationId, organizationId)
+      )
+    );
 
   return {
     conversationId: targetConvId,

@@ -13,11 +13,34 @@ import { auth } from '../lib/firebase.ts';
 const COLORS = ['#6366f1', '#8b5cf6', '#ec4899', '#f43f5e', '#f59e0b'];
 
 export const AnalyticsDashboardView: React.FC = () => {
-  const { activeOrg, formatCurrency } = useWorkspace();
+  const { activeOrg, formatCurrency, resolvedTheme } = useWorkspace();
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
   const [dateRange, setDateRange] = useState('30d');
+
+  const isDark = resolvedTheme === 'dark';
+  const chartGridStroke = isDark ? '#334155' : '#e2e8f0';
+  const chartAxisTickColor = isDark ? '#94a3b8' : '#64748b';
+  const chartTooltipStyle: React.CSSProperties = isDark
+    ? {
+        backgroundColor: '#0f172a',
+        border: '1px solid #1e293b',
+        borderRadius: '8px',
+        fontSize: '12px',
+        color: '#f1f5f9',
+      }
+    : {
+        backgroundColor: '#ffffff',
+        border: '1px solid #e2e8f0',
+        borderRadius: '8px',
+        fontSize: '12px',
+        color: '#0f172a',
+        boxShadow: '0 4px 12px rgba(15, 23, 42, 0.08)',
+      };
+  const chartTooltipItemStyle: React.CSSProperties = {
+    color: isDark ? '#a78bfa' : '#6d28d9',
+  };
 
   useEffect(() => {
     const fetchData = async () => {
@@ -168,12 +191,12 @@ export const AnalyticsDashboardView: React.FC = () => {
                     <stop offset="95%" stopColor="#6366f1" stopOpacity={0}/>
                   </linearGradient>
                 </defs>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#334155" opacity={0.1}/>
-                <XAxis dataKey="name" fontSize={10} axisLine={false} tickLine={false} />
-                <YAxis fontSize={10} axisLine={false} tickLine={false} tickFormatter={(value) => `$${value/1000}k`} />
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={chartGridStroke} opacity={isDark ? 0.25 : 0.7} />
+                <XAxis dataKey="name" fontSize={10} axisLine={false} tickLine={false} tick={{ fill: chartAxisTickColor }} />
+                <YAxis fontSize={10} axisLine={false} tickLine={false} tick={{ fill: chartAxisTickColor }} tickFormatter={(value) => `$${value/1000}k`} />
                 <Tooltip 
-                  contentStyle={{ backgroundColor: '#1e293b', border: 'none', borderRadius: '8px', fontSize: '12px', color: '#fff' }}
-                  itemStyle={{ color: '#818cf8' }}
+                  contentStyle={chartTooltipStyle}
+                  itemStyle={chartTooltipItemStyle}
                 />
                 <Area type="monotone" dataKey="value" stroke="#6366f1" fillOpacity={1} fill="url(#colorValue)" />
               </AreaChart>
@@ -200,7 +223,8 @@ export const AnalyticsDashboardView: React.FC = () => {
                   ))}
                 </Pie>
                 <Tooltip 
-                  contentStyle={{ backgroundColor: '#1e293b', border: 'none', borderRadius: '8px', fontSize: '12px', color: '#fff' }}
+                  contentStyle={chartTooltipStyle}
+                  itemStyle={chartTooltipItemStyle}
                 />
               </PieChart>
             </ResponsiveContainer>

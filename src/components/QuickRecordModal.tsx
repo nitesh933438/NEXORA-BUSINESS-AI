@@ -1,13 +1,17 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { PlusCircle, X } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext.tsx';
 import { ModuleId } from '../types/nexora.ts';
+import { handleDialogKeyDown } from '../lib/appShell.ts';
 
 interface QuickRecordModalProps {
   isOpen: boolean;
   initialEntityType: string;
   onClose: () => void;
 }
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 const ENTITY_TO_MODULE: Record<string, ModuleId> = {
   customer: 'crm',
@@ -32,6 +36,7 @@ export const QuickRecordModal: React.FC<QuickRecordModalProps> = ({
   const [formData, setFormData] = useState<Record<string, any>>({});
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (initialEntityType) {
@@ -40,6 +45,23 @@ export const QuickRecordModal: React.FC<QuickRecordModalProps> = ({
     setFormData({});
     setError(null);
   }, [initialEntityType, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const focusableNodes = dialogRef.current
+        ? Array.from(dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
+        : [];
+      handleDialogKeyDown(e, {
+        isOpen: true,
+        onClose,
+        focusableElements: focusableNodes,
+        activeElement: (document.activeElement as HTMLElement) || null,
+      });
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -63,25 +85,40 @@ export const QuickRecordModal: React.FC<QuickRecordModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="w-full max-w-lg rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
-          <div className="flex items-center gap-2.5">
-            <PlusCircle className="w-4 h-4 text-violet-600 dark:text-violet-400" />
-            <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
+    <div
+      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Create Workspace Record"
+    >
+      <div
+        className="fixed inset-0"
+        onClick={onClose}
+        aria-hidden="true"
+      />
+      <div
+        ref={dialogRef}
+        className="nx-surface relative z-10 w-full max-w-lg max-h-[90vh] flex flex-col rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden"
+      >
+        <div className="flex items-center justify-between px-4 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <PlusCircle className="w-4 h-4 text-violet-600 dark:text-violet-400 shrink-0" />
+            <h3 className="font-display text-sm sm:text-base font-bold text-slate-900 dark:text-white truncate">
               Create Workspace Record ({activeOrg?.name})
             </h3>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+            aria-label="Close modal"
+            className="min-w-[38px] min-h-[38px] inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="p-6 space-y-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 pb-2 border-b border-slate-100 dark:border-slate-800">
+        <form onSubmit={handleSubmit} className="p-4 sm:p-6 space-y-4 overflow-y-auto">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 pb-2 border-b border-slate-100 dark:border-slate-800">
             <span>Tenant ID: #{activeOrg?.id}</span>
             <span>Active Role: {effectiveRole.toUpperCase()}</span>
             <span>Currency: {activeOrg?.currency}</span>

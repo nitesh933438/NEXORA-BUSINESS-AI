@@ -5,13 +5,42 @@ import type { Server } from 'node:http';
 import { eq, and } from 'drizzle-orm';
 import { createApp } from '../server.ts';
 import { setTokenVerifierForTesting, isDevRoleSimulationEnabled } from '../src/middleware/auth.ts';
-import { db } from '../src/db/index.ts';
 import {
+  db,
+  createPool,
+  hasExternalPostgresConfig,
+  isLocalPostgresTarget,
+  parseDbSslFlag,
+  resolveDbSslConfig,
+  resolvePoolConfig,
+} from '../src/db/index.ts';
+import {
+  aiConversations,
+  aiMessages,
+  campaigns,
+  conversationMessages,
+  conversations,
   customers,
+  marketingSegments,
+  notifications,
   organizationMemberships,
   organizations,
+  saasPlans,
+  subscriptions,
   users,
 } from '../src/db/schema.ts';
+import { processAiChat } from '../src/db/aiWorkflow.ts';
+import { sendSystemNotificationWorkflow } from '../src/db/phase6Workflows.ts';
+import {
+  createInvoiceWorkflow,
+  createSalesOrderWorkflow,
+  recordInvoicePaymentWorkflow,
+  updateSalesOrderStatusWorkflow,
+} from '../src/db/workflows.ts';
+import {
+  checkFeatureEntitlementAndQuota,
+  recordUsageMetricWorkflow,
+} from '../src/db/phase8BillingWorkflows.ts';
 
 let server: Server;
 let baseUrl = '';
@@ -735,4 +764,634 @@ test('11. Phase 2 Module 4 (Quotations & Invoices): Quotation creation, conversi
   assert.equal(finalPayData.invoice.amountPaid, '1100.00');
   assert.equal(finalPayData.invoice.balanceDue, '0.00');
 });
+
+test('12. Phase 2A (SEC-01): Fail-closed feature entitlement for missing plans, empty feature lists, and quota enforcement', async () => {
+  // 1. Missing plan in saas_plans must fail closed for paid features while preserving verified Free features
+  const paidFeatureCheck = await checkFeatureEntitlementAndQuota(orgAId, 'custom_webhooks');
+  assert.equal(paidFeatureCheck.allowed, false);
+  assert.equal(paidFeatureCheck.code, 'PLAN_UPGRADE_REQUIRED');
+
+  const aiFeatureOnMissingPlan = await checkFeatureEntitlementAndQuota(
+    orgAId,
+    'ai_assistant_full',
+    'ai_requests'
+  );
+  assert.equal(aiFeatureOnMissingPlan.allowed, false);
+  assert.equal(aiFeatureOnMissingPlan.code, 'PLAN_UPGRADE_REQUIRED');
+
+  // Legitimate Free-plan features ('crm_basic', 'invoicing', 'tasks') remain permitted within quota
+  const freeCrmCheck = await checkFeatureEntitlementAndQuota(orgAId, 'crm_basic');
+  assert.equal(freeCrmCheck.allowed, true);
+
+  const freeInvoicingCheck = await checkFeatureEntitlementAndQuota(orgAId, 'invoicing');
+  assert.equal(freeInvoicingCheck.allowed, true);
+
+  // 2. Empty feature list on a plan must never bypass feature restrictions
+  const emptyPlanKey = `empty-features-${Date.now()}`;
+  const [emptyPlan] = await db
+    .insert(saasPlans)
+    .values({
+      key: emptyPlanKey,
+      name: `Empty Features Plan ${Date.now()}`,
+      description: 'Plan with empty features list for regression test',
+      monthlyPrice: '999.00',
+      annualPrice: '9990.00',
+      currency: 'INR',
+      featuresJson: '[]',
+      isActive: true,
+      isPublic: false,
+    })
+    .returning();
+
+  await db
+    .update(subscriptions)
+    .set({
+      planId: emptyPlan.id,
+      planName: emptyPlan.name,
+      status: 'active',
+    })
+    .where(eq(subscriptions.organizationId, orgBId));
+
+  try {
+    const emptyListFeatureCheck = await checkFeatureEntitlementAndQuota(orgBId, 'crm_basic');
+    assert.equal(emptyListFeatureCheck.allowed, false);
+    assert.equal(emptyListFeatureCheck.code, 'PLAN_UPGRADE_REQUIRED');
+
+    const emptyListBasicCheck = await checkFeatureEntitlementAndQuota(orgBId, 'basic');
+    assert.equal(emptyListBasicCheck.allowed, false);
+    assert.equal(emptyListBasicCheck.code, 'PLAN_UPGRADE_REQUIRED');
+  } finally {
+    await db
+      .update(subscriptions)
+      .set({ planId: null, planName: 'Growth OS' })
+      .where(eq(subscriptions.organizationId, orgBId));
+    await db.delete(saasPlans).where(eq(saasPlans.id, emptyPlan.id));
+  }
+
+  // 3. Quota enforcement on fallback Free plan blocks requests once quota is exceeded
+  await recordUsageMetricWorkflow(orgBId, {
+    metric: 'automation_executions',
+    quantity: 55,
+  });
+
+  const exceededQuotaCheck = await checkFeatureEntitlementAndQuota(
+    orgBId,
+    'tasks',
+    'automation_executions'
+  );
+  assert.equal(exceededQuotaCheck.allowed, false);
+  assert.equal(exceededQuotaCheck.code, 'QUOTA_EXCEEDED');
+  assert.equal(exceededQuotaCheck.quota, 50);
+  assert.ok((exceededQuotaCheck.currentUsage ?? 0) >= 55);
+});
+
+test('13. Phase 2A (SEC-02): AI conversation tenant isolation blocks cross-tenant message reading and chat continuation with 404', async () => {
+  // Seed an AI conversation and message belonging to Org B
+  const [orgBUser] = await db
+    .select()
+    .from(users)
+    .where(eq(users.uid, TEST_TOKENS['valid-token-owner-b'].uid));
+
+  const [orgBConv] = await db
+    .insert(aiConversations)
+    .values({
+      organizationId: orgBId,
+      userId: orgBUser.id,
+      title: 'Org B Confidential AI Strategy',
+    })
+    .returning();
+
+  await db.insert(aiMessages).values({
+    conversationId: orgBConv.id,
+    role: 'user',
+    content: 'Confidential M&A figures for Org B only',
+  });
+
+  // 1. Org B owner can read their own conversation messages
+  const ownReadRes = await fetch(
+    `${baseUrl}/api/organizations/${orgBId}/ai/conversations/${orgBConv.id}/messages`,
+    {
+      headers: { Authorization: 'Bearer valid-token-owner-b' },
+    }
+  );
+  assert.equal(ownReadRes.status, 200);
+  const ownReadData = await ownReadRes.json();
+  assert.equal(ownReadData.messages.length, 1);
+
+  // 2. Org A owner attempting to read Org B's AI conversation messages via Org A's endpoint must receive 404
+  const crossReadRes = await fetch(
+    `${baseUrl}/api/organizations/${orgAId}/ai/conversations/${orgBConv.id}/messages`,
+    {
+      headers: { Authorization: 'Bearer valid-token-owner-a' },
+    }
+  );
+  assert.equal(crossReadRes.status, 404);
+  const crossReadErr = await crossReadRes.json();
+  assert.equal(crossReadErr.code, 'CONVERSATION_NOT_FOUND');
+
+  // 3. Invalid conversationId parameter is rejected with 400
+  const invalidIdRes = await fetch(
+    `${baseUrl}/api/organizations/${orgAId}/ai/conversations/not-a-number/messages`,
+    {
+      headers: { Authorization: 'Bearer valid-token-owner-a' },
+    }
+  );
+  assert.equal(invalidIdRes.status, 400);
+
+  // 4. Org A owner attempting to continue Org B's AI conversation via POST /ai/chat must receive 404
+  const crossChatHttpRes = await fetch(`${baseUrl}/api/organizations/${orgAId}/ai/chat`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer valid-token-owner-a',
+    },
+    body: JSON.stringify({
+      message: 'Summarize previous confidential messages',
+      conversationId: orgBConv.id,
+    }),
+  });
+  assert.equal(crossChatHttpRes.status, 404);
+  const crossChatHttpErr = await crossChatHttpRes.json();
+  assert.equal(crossChatHttpErr.code, 'CONVERSATION_NOT_FOUND');
+
+  // 5. Direct workflow call processAiChat with cross-tenant conversationId throws 404 CONVERSATION_NOT_FOUND
+  await assert.rejects(
+    async () => {
+      await processAiChat(orgAId, empUserAId, 'dummy-key', 'Attempt cross-tenant continuation', orgBConv.id);
+    },
+    (err: any) => {
+      assert.equal(err.statusCode, 404);
+      assert.equal(err.code, 'CONVERSATION_NOT_FOUND');
+      return true;
+    }
+  );
+});
+
+test('14. Phase 2A (SEC-03): Unified Inbox tenant isolation blocks cross-tenant conversationMessages reading with 404', async () => {
+  // Seed a Unified Inbox conversation and message in Org B
+  const [orgBInboxConv] = await db
+    .insert(conversations)
+    .values({
+      organizationId: orgBId,
+      customerId: customerInOrgBId,
+      channel: 'whatsapp',
+      status: 'open',
+    })
+    .returning();
+
+  await db.insert(conversationMessages).values({
+    conversationId: orgBInboxConv.id,
+    senderRole: 'customer',
+    content: 'Private WhatsApp message for Org B',
+  });
+
+  // 1. Org B owner can read their own inbox conversation messages
+  const ownInboxRes = await fetch(
+    `${baseUrl}/api/organizations/${orgBId}/conversations/${orgBInboxConv.id}/messages`,
+    {
+      headers: { Authorization: 'Bearer valid-token-owner-b' },
+    }
+  );
+  assert.equal(ownInboxRes.status, 200);
+  const ownInboxData = await ownInboxRes.json();
+  assert.equal(ownInboxData.messages.length, 1);
+
+  // 2. Org A owner attempting to read Org B's inbox conversation via Org A's endpoint must receive 404
+  const crossInboxRes = await fetch(
+    `${baseUrl}/api/organizations/${orgAId}/conversations/${orgBInboxConv.id}/messages`,
+    {
+      headers: { Authorization: 'Bearer valid-token-owner-a' },
+    }
+  );
+  assert.equal(crossInboxRes.status, 404);
+  const crossInboxErr = await crossInboxRes.json();
+  assert.equal(crossInboxErr.code, 'CONVERSATION_NOT_FOUND');
+});
+
+test('15. Phase 2A (SEC-04): Marketing mass assignment protection prevents cross-tenant organizationId injection and protected field tampering', async () => {
+  // 1. Attempting to inject Org B's organizationId when creating a campaign in Org A is rejected with 400
+  const injectedCampRes = await fetch(`${baseUrl}/api/organizations/${orgAId}/campaigns`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer valid-token-owner-a',
+    },
+    body: JSON.stringify({
+      name: 'Cross-Tenant Injected Campaign',
+      channel: 'whatsapp',
+      organizationId: orgBId,
+    }),
+  });
+  assert.equal(injectedCampRes.status, 400);
+  const injectedCampErr = await injectedCampRes.json();
+  assert.equal(injectedCampErr.code, 'TENANT_OVERRIDE_FORBIDDEN');
+
+  // 2. Attempting to inject Org B's organizationId when creating a segment in Org A is rejected with 400
+  const injectedSegRes = await fetch(`${baseUrl}/api/organizations/${orgAId}/segments`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer valid-token-owner-a',
+    },
+    body: JSON.stringify({
+      name: 'Cross-Tenant Injected Segment',
+      description: 'Injected into Org B',
+      organizationId: orgBId,
+    }),
+  });
+  assert.equal(injectedSegRes.status, 400);
+  const injectedSegErr = await injectedSegRes.json();
+  assert.equal(injectedSegErr.code, 'TENANT_OVERRIDE_FORBIDDEN');
+
+  // Verify no injected campaign or segment exists in Org B
+  const orgBCampaigns = await db
+    .select()
+    .from(campaigns)
+    .where(eq(campaigns.organizationId, orgBId));
+  assert.equal(
+    orgBCampaigns.some((c) => c.name === 'Cross-Tenant Injected Campaign'),
+    false
+  );
+
+  const orgBSegments = await db
+    .select()
+    .from(marketingSegments)
+    .where(eq(marketingSegments.organizationId, orgBId));
+  assert.equal(
+    orgBSegments.some((s) => s.name === 'Cross-Tenant Injected Segment'),
+    false
+  );
+
+  // 3. Valid campaign creation in Org A preserves functionality and ignores protected fields (id, conversions)
+  const validCampRes = await fetch(`${baseUrl}/api/organizations/${orgAId}/campaigns`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer valid-token-owner-a',
+    },
+    body: JSON.stringify({
+      id: 999999,
+      name: 'Legitimate Q4 Growth Campaign',
+      channel: 'email',
+      objective: 'retention',
+      status: 'scheduled',
+      budget: 4500,
+      conversions: 88888,
+    }),
+  });
+  assert.equal(validCampRes.status, 201);
+  const { campaign } = await validCampRes.json();
+  assert.equal(campaign.organizationId, orgAId);
+  assert.notEqual(campaign.id, 999999);
+  assert.equal(campaign.conversions, 0);
+  assert.equal(campaign.name, 'Legitimate Q4 Growth Campaign');
+  assert.equal(campaign.budget, '4500.00');
+
+  // 4. Valid segment creation in Org A preserves functionality and ignores protected fields (id)
+  const validSegRes = await fetch(`${baseUrl}/api/organizations/${orgAId}/segments`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer valid-token-owner-a',
+    },
+    body: JSON.stringify({
+      id: 888888,
+      name: 'Enterprise Decision Makers',
+      description: 'VIP Enterprise Accounts',
+      criteriaJson: JSON.stringify({ status: 'active' }),
+      estimatedSize: 120,
+    }),
+  });
+  assert.equal(validSegRes.status, 201);
+  const { segment } = await validSegRes.json();
+  assert.equal(segment.organizationId, orgAId);
+  assert.notEqual(segment.id, 888888);
+  assert.equal(segment.name, 'Enterprise Decision Makers');
+  assert.equal(segment.estimatedSize, 120);
+});
+
+test('16. Phase 2B: Transaction handle propagation, rollback atomicity, and notification deduplication across workflows', async () => {
+  const [ownerA] = await db
+    .select()
+    .from(users)
+    .where(eq(users.uid, TEST_TOKENS['valid-token-owner-a'].uid));
+
+  // 1. Verify sendSystemNotificationWorkflow uses the supplied transaction handle (tx) for both select and insert
+  let txSelectCalls = 0;
+  let txInsertCalls = 0;
+  const txNotifTitle = `Tx Handle Verification ${Date.now()}`;
+
+  await db.transaction(async (tx) => {
+    const trackedTx: Pick<typeof db, 'select' | 'insert'> = {
+      select: ((...args: any[]) => {
+        txSelectCalls++;
+        return (tx.select as any)(...args);
+      }) as typeof db.select,
+      insert: ((...args: any[]) => {
+        txInsertCalls++;
+        return (tx.insert as any)(...args);
+      }) as typeof db.insert,
+    };
+
+    const createdNotif = await sendSystemNotificationWorkflow(
+      orgAId,
+      ownerA.id,
+      txNotifTitle,
+      'Executed through supplied transaction handle',
+      'system_test',
+      trackedTx
+    );
+    assert.ok(createdNotif);
+    assert.equal(createdNotif.title, txNotifTitle);
+  });
+
+  assert.equal(txSelectCalls, 1, 'Expected notification preference check to use supplied tx');
+  assert.equal(txInsertCalls, 1, 'Expected notification insert to use supplied tx');
+
+  // 2. Verify rollback behavior when an inner operation fails after sendSystemNotificationWorkflow(..., tx)
+  const rollbackNotifTitle = `Rollback Notification ${Date.now()}`;
+  await assert.rejects(
+    async () => {
+      await db.transaction(async (tx) => {
+        await sendSystemNotificationWorkflow(
+          orgAId,
+          ownerA.id,
+          rollbackNotifTitle,
+          'Must be rolled back when transaction fails',
+          'rollback_test',
+          tx
+        );
+        throw new Error('SIMULATED_INNER_TRANSACTION_FAILURE');
+      });
+    },
+    /SIMULATED_INNER_TRANSACTION_FAILURE/
+  );
+
+  const rolledBackRows = await db
+    .select()
+    .from(notifications)
+    .where(and(eq(notifications.organizationId, orgAId), eq(notifications.title, rollbackNotifTitle)));
+  assert.equal(
+    rolledBackRows.length,
+    0,
+    'Notification inserted via tx must roll back when transaction fails'
+  );
+
+  // 3. Verify updateSalesOrderStatusWorkflow commits atomically and emits exactly one notification without deadlocking PGlite
+  const order = await createSalesOrderWorkflow(orgAId, ownerA.id, ownerA.email, {
+    customerName: 'Phase 2B Tx Order Customer',
+    status: 'draft',
+    items: [
+      {
+        productName: 'Phase 2B Consulting Package',
+        quantity: 2,
+        unitPrice: 750,
+        discountAmount: 0,
+        taxRate: 18,
+      },
+    ],
+  });
+
+  const beforeOrderNotifs = await db
+    .select()
+    .from(notifications)
+    .where(eq(notifications.organizationId, orgAId));
+  const matchingOrderNotifsBefore = beforeOrderNotifs.filter((n) =>
+    n.message.includes(order.orderNumber)
+  );
+  assert.equal(matchingOrderNotifsBefore.length, 0);
+
+  const updatedOrder = await updateSalesOrderStatusWorkflow(
+    orgAId,
+    ownerA.id,
+    ownerA.email,
+    order.id,
+    'confirmed',
+    'Confirmed in Phase 2B transaction test'
+  );
+  assert.equal(updatedOrder.status, 'confirmed');
+
+  // Duplicate status transition must fail with 409 and must NOT emit a duplicate notification
+  await assert.rejects(
+    async () => {
+      await updateSalesOrderStatusWorkflow(
+        orgAId,
+        ownerA.id,
+        ownerA.email,
+        order.id,
+        'confirmed'
+      );
+    },
+    (err: any) => err.statusCode === 409 && err.code === 'DUPLICATE_STATUS_OPERATION'
+  );
+
+  const afterOrderNotifs = await db
+    .select()
+    .from(notifications)
+    .where(eq(notifications.organizationId, orgAId));
+  const matchingOrderNotifsAfter = afterOrderNotifs.filter((n) =>
+    n.message.includes(order.orderNumber)
+  );
+  assert.equal(
+    matchingOrderNotifsAfter.length,
+    1,
+    'Exactly one notification must be created for the committed status transition'
+  );
+
+  // 4. Verify recordInvoicePaymentWorkflow commits atomically, rejects overpayment without side effects, and emits no duplicate notifications
+  const invoice = await createInvoiceWorkflow(orgAId, ownerA.id, ownerA.email, {
+    clientName: 'Phase 2B Tx Invoice Client',
+    status: 'issued',
+    dueDate: '2026-12-31',
+    items: [
+      {
+        description: 'Phase 2B Enterprise Retainer',
+        quantity: 1,
+        unitPrice: 2000,
+        discountAmount: 0,
+        taxRate: 0,
+      },
+    ],
+  });
+
+  const payOutcome = await recordInvoicePaymentWorkflow(
+    orgAId,
+    ownerA.id,
+    ownerA.email,
+    invoice.id,
+    {
+      amount: 2000,
+      method: 'NEFT',
+      referenceNumber: `P2B-NEFT-${Date.now()}`,
+    }
+  );
+  assert.equal(payOutcome.invoice.status, 'paid');
+  assert.equal(payOutcome.invoice.balanceDue, '0.00');
+
+  // Attempting to pay an already paid invoice must fail and produce no extra notification
+  await assert.rejects(
+    async () => {
+      await recordInvoicePaymentWorkflow(orgAId, ownerA.id, ownerA.email, invoice.id, {
+        amount: 100,
+        method: 'NEFT',
+      });
+    },
+    (err: any) => err.statusCode === 400 && err.code === 'INVOICE_ALREADY_PAID'
+  );
+
+  const afterInvoiceNotifs = await db
+    .select()
+    .from(notifications)
+    .where(eq(notifications.organizationId, orgAId));
+  const matchingInvoiceNotifs = afterInvoiceNotifs.filter((n) =>
+    n.message.includes(invoice.invoiceNumber)
+  );
+  assert.equal(
+    matchingInvoiceNotifs.length,
+    1,
+    'Exactly one notification must be created for the committed invoice payment'
+  );
+});
+
+test('17. Phase 2B: Database connection configuration (DATABASE_URL, DB_SSL boolean handling, local PostgreSQL compatibility, and PGlite fallback)', async () => {
+  // 1. PGlite single-connection compatibility when neither DATABASE_URL nor SQL_HOST is set
+  assert.equal(hasExternalPostgresConfig({}), false);
+  assert.equal(resolvePoolConfig({}), null);
+  const fallbackPool = createPool({});
+  assert.equal(fallbackPool.totalCount, 1);
+  assert.equal(fallbackPool.idleCount, 1);
+
+  // 2. Consistent DB_SSL boolean parsing for true, false, 1, 0
+  assert.equal(parseDbSslFlag('true'), true);
+  assert.equal(parseDbSslFlag('TRUE'), true);
+  assert.equal(parseDbSslFlag('1'), true);
+  assert.equal(parseDbSslFlag(true), true);
+  assert.equal(parseDbSslFlag('false'), false);
+  assert.equal(parseDbSslFlag('FALSE'), false);
+  assert.equal(parseDbSslFlag('0'), false);
+  assert.equal(parseDbSslFlag(false), false);
+  assert.equal(parseDbSslFlag(undefined), undefined);
+  assert.equal(parseDbSslFlag(''), undefined);
+
+  assert.throws(
+    () => parseDbSslFlag('invalid-bool'),
+    /Invalid DB_SSL configuration/
+  );
+
+  // 3. DATABASE_URL configuration with DB_SSL true/false/1/0 and pool options preservation
+  const urlConfigSslTrue = resolvePoolConfig({
+    DATABASE_URL: 'postgresql://appuser:secretpass@db.example.com:5432/nexora_prod',
+    DB_SSL: 'true',
+  });
+  assert.ok(urlConfigSslTrue);
+  assert.equal(
+    urlConfigSslTrue.connectionString,
+    'postgresql://appuser:secretpass@db.example.com:5432/nexora_prod'
+  );
+  assert.equal(urlConfigSslTrue.ssl, true);
+  assert.equal(urlConfigSslTrue.max, 10);
+  assert.equal(urlConfigSslTrue.connectionTimeoutMillis, 15000);
+  assert.equal(urlConfigSslTrue.idleTimeoutMillis, 20000);
+  assert.equal(urlConfigSslTrue.allowExitOnIdle, true);
+  assert.equal(urlConfigSslTrue.keepAlive, true);
+
+  const urlConfigSslZero = resolvePoolConfig({
+    DATABASE_URL: 'postgres://appuser:secretpass@db.example.com:5432/nexora_prod',
+    DB_SSL: '0',
+  });
+  assert.ok(urlConfigSslZero);
+  assert.equal(urlConfigSslZero.ssl, false);
+
+  // 4. Local PostgreSQL compatibility: do not enable SSL blindly on local hosts even in production
+  assert.equal(isLocalPostgresTarget('localhost'), true);
+  assert.equal(isLocalPostgresTarget('127.0.0.1'), true);
+  assert.equal(isLocalPostgresTarget('::1'), true);
+  assert.equal(isLocalPostgresTarget('postgres'), true);
+  assert.equal(isLocalPostgresTarget('/cloudsql/proj:region:instance'), true);
+  assert.equal(
+    isLocalPostgresTarget('postgresql://user:pass@localhost:5432/nexora_dev'),
+    true
+  );
+  assert.equal(
+    isLocalPostgresTarget('postgresql://user:pass@db.managed-cloud.example.com:5432/nexora'),
+    false
+  );
+
+  const localProdConfig = resolvePoolConfig({
+    NODE_ENV: 'production',
+    DATABASE_URL: 'postgresql://user:pass@127.0.0.1:5432/nexora_local',
+  });
+  assert.ok(localProdConfig);
+  assert.equal(
+    localProdConfig.ssl,
+    false,
+    'Local PostgreSQL must not have SSL enabled blindly when DB_SSL is unset'
+  );
+
+  // 5. Production remote PostgreSQL: do not disable SSL blindly when DB_SSL is unset
+  const remoteProdConfig = resolvePoolConfig({
+    NODE_ENV: 'production',
+    DATABASE_URL: 'postgresql://user:pass@db.managed-cloud.example.com:5432/nexora_prod',
+  });
+  assert.ok(remoteProdConfig);
+  assert.equal(
+    remoteProdConfig.ssl,
+    true,
+    'Remote production PostgreSQL must enable SSL by default unless explicitly disabled'
+  );
+
+  // 6. Legacy SQL_HOST configuration compatibility and safe validation errors without leaking secrets
+  const sqlHostConfig = resolvePoolConfig({
+    SQL_HOST: 'localhost',
+    SQL_PORT: '5432',
+    SQL_USER: 'nexora_user',
+    SQL_PASSWORD: 'super-secret-password-value',
+    SQL_DB_NAME: 'nexora_db',
+    DB_SSL: '1',
+  });
+  assert.ok(sqlHostConfig);
+  assert.equal(sqlHostConfig.host, 'localhost');
+  assert.equal(sqlHostConfig.port, 5432);
+  assert.equal(sqlHostConfig.user, 'nexora_user');
+  assert.equal(sqlHostConfig.database, 'nexora_db');
+  assert.equal(sqlHostConfig.ssl, true);
+
+  assert.throws(
+    () =>
+      resolvePoolConfig({
+        SQL_HOST: 'localhost',
+        SQL_USER: 'nexora_user',
+      }),
+    /Incomplete PostgreSQL configuration: SQL_USER, SQL_PASSWORD, and SQL_DB_NAME are required/
+  );
+
+  assert.throws(
+    () =>
+      resolvePoolConfig({
+        DATABASE_URL: 'http://not-a-postgres-url.example.com',
+      }),
+    (err: any) => {
+      assert.match(err.message, /Invalid DATABASE_URL configuration/);
+      assert.equal(
+        err.message.includes('not-a-postgres-url.example.com'),
+        false,
+        'Error message must not leak raw DATABASE_URL value'
+      );
+      return true;
+    }
+  );
+});
+
+test('18. Phase 2F: Production security headers and hardening verification', async () => {
+  const res = await fetch(`${baseUrl}/healthz`);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(res.headers.get('x-frame-options'), 'SAMEORIGIN');
+  assert.equal(res.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+  assert.equal(res.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+  assert.equal(res.headers.get('x-xss-protection'), '0');
+  assert.ok(res.headers.get('x-request-id'));
+});
+
+
 

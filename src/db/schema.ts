@@ -2665,4 +2665,45 @@ export const platformSecurityAuditLogsRelations = relations(
   })
 );
 
+// ============================================================================
+// PHASE 3A: PRODUCTION-GRADE PERSISTENT OBJECT STORAGE (CLOUDFLARE R2)
+// ============================================================================
+
+export const storageFiles = pgTable(
+  'storage_files',
+  {
+    id: serial('id').primaryKey(),
+    organizationId: integer('organization_id')
+      .references(() => organizations.id, { onDelete: 'cascade' })
+      .notNull(),
+    uploadedByUserId: integer('uploaded_by_user_id')
+      .references(() => users.id, { onDelete: 'set null' }),
+    storageProvider: text('storage_provider').notNull().default('cloudflare-r2'),
+    bucket: text('bucket').notNull(),
+    objectKey: text('object_key').notNull().unique(),
+    originalFilename: text('original_filename').notNull(),
+    mimeType: text('mime_type').notNull(),
+    fileSize: integer('file_size').notNull(),
+    checksum: text('checksum'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+    deletedAt: timestamp('deleted_at'),
+  },
+  (table) => [
+    index('storage_files_org_idx').on(table.organizationId),
+    index('storage_files_key_idx').on(table.objectKey),
+  ]
+);
+
+export const storageFilesRelations = relations(storageFiles, ({ one }) => ({
+  organization: one(organizations, {
+    fields: [storageFiles.organizationId],
+    references: [organizations.id],
+  }),
+  uploadedBy: one(users, {
+    fields: [storageFiles.uploadedByUserId],
+    references: [users.id],
+  }),
+}));
+
 

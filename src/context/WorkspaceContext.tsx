@@ -8,6 +8,16 @@ import {
   WorkspaceBundle,
   WorkspaceMembership,
 } from '../types/nexora.ts';
+import {
+  ThemePreference,
+  ResolvedTheme,
+  readStoredThemePreference,
+  writeStoredThemePreference,
+  resolveEffectiveTheme,
+  getSystemPrefersDark,
+  subscribeToSystemThemeChanges,
+  normalizeThemePreference,
+} from '../lib/theme.ts';
 
 interface UserProfile {
   id: number;
@@ -22,7 +32,9 @@ interface WorkspaceContextValue {
   setViewMode: (mode: 'landing' | 'app') => void;
   activeModule: ModuleId;
   setActiveModule: (mod: ModuleId) => void;
-  theme: 'dark' | 'light';
+  theme: ThemePreference;
+  resolvedTheme: ResolvedTheme;
+  setTheme: (theme: ThemePreference) => void;
   toggleTheme: () => void;
   authInitializing: boolean;
   firebaseUser: FirebaseUser | null;
@@ -91,7 +103,10 @@ const CURRENCY_LOCALES: Record<string, { locale: string; currency: string }> = {
 export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [viewMode, setViewMode] = useState<'landing' | 'app'>('landing');
   const [activeModule, setActiveModule] = useState<ModuleId>('overview');
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [theme, setThemeState] = useState<ThemePreference>(() => readStoredThemePreference());
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
+    resolveEffectiveTheme(readStoredThemePreference(), getSystemPrefersDark())
+  );
   const [authInitializing, setAuthInitializing] = useState<boolean>(true);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [idToken, setIdToken] = useState<string | null>(null);
@@ -105,19 +120,40 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [error, setError] = useState<string | null>(null);
   const [sampleMode, setSampleMode] = useState<boolean>(false);
 
-  // Sync theme with <html> element
+  const setTheme = useCallback(
+    (
+      newThemeOrUpdater:
+        | ThemePreference
+        | ((prev: ThemePreference) => ThemePreference)
+    ) => {
+      setThemeState((prev) => {
+        const nextPref = normalizeThemePreference(
+          typeof newThemeOrUpdater === 'function' ? newThemeOrUpdater(prev) : newThemeOrUpdater
+        );
+        writeStoredThemePreference(nextPref);
+        return nextPref;
+      });
+    },
+    []
+  );
+
+  // Sync theme with <html> element and system preference without overwriting saved 'system' preference
   useEffect(() => {
-    const root = document.documentElement;
-    if (theme === 'dark') {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
-    }
+    return subscribeToSystemThemeChanges({
+      preference: theme,
+      onResolvedChange: (nextResolved) => {
+        setResolvedTheme(nextResolved);
+      },
+    });
   }, [theme]);
 
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
-  }, []);
+    setTheme((prev) => {
+      if (prev === 'light') return 'dark';
+      if (prev === 'dark') return 'system';
+      return 'light';
+    });
+  }, [setTheme]);
 
   // Listen to Firebase Auth state changes (storing verified ID token strictly in memory)
   useEffect(() => {
@@ -441,6 +477,8 @@ export const WorkspaceProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         activeModule,
         setActiveModule,
         theme,
+        resolvedTheme,
+        setTheme,
         toggleTheme,
         authInitializing,
         firebaseUser,

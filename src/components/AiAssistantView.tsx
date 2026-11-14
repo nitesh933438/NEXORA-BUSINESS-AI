@@ -20,7 +20,7 @@ interface Conversation {
 }
 
 export const AiAssistantView: React.FC = () => {
-  const { activeOrg } = useWorkspace();
+  const { activeOrg, apiRequest } = useWorkspace();
   const [prompt, setPrompt] = useState('');
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConvId, setActiveConvId] = useState<number | null>(null);
@@ -51,14 +51,11 @@ export const AiAssistantView: React.FC = () => {
   }, [messages, loading]);
 
   const fetchConversations = async () => {
+    if (!activeOrg) return;
     setConvLoading(true);
     try {
-      const token = await auth.currentUser?.getIdToken();
-      const res = await fetch(`/api/organizations/${activeOrg?.id}/ai/conversations`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await res.json();
-      if (res.ok) setConversations(data.conversations);
+      const data = await apiRequest(`/organizations/${activeOrg.id}/ai/conversations`);
+      setConversations(data.conversations || []);
     } catch (err) {
       console.error('Failed to load conversations', err);
     } finally {
@@ -67,14 +64,11 @@ export const AiAssistantView: React.FC = () => {
   };
 
   const fetchMessages = async (id: number) => {
+    if (!activeOrg) return;
     setLoading(true);
     try {
-      const token = await auth.currentUser?.getIdToken();
-      const res = await fetch(`/api/organizations/${activeOrg?.id}/ai/conversations/${id}/messages`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await res.json();
-      if (res.ok) setMessages(data.messages);
+      const data = await apiRequest(`/organizations/${activeOrg.id}/ai/conversations/${id}/messages`);
+      setMessages(data.messages || []);
     } catch (err) {
       console.error('Failed to load messages', err);
     } finally {
@@ -101,34 +95,26 @@ export const AiAssistantView: React.FC = () => {
     setMessages(prev => [...prev, tempMsg]);
 
     try {
-      const token = await auth.currentUser?.getIdToken();
-      const res = await fetch(`/api/organizations/${activeOrg.id}/ai/chat`, {
+      const data = await apiRequest(`/organizations/${activeOrg.id}/ai/chat`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
+        body: {
           message: cleanMsg,
           conversationId: activeConvId || undefined,
-        }),
+        },
       });
 
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'AI request failed');
-
-      if (!activeConvId) {
+      if (!activeConvId && data.conversationId) {
         setActiveConvId(data.conversationId);
         fetchConversations();
-      } else {
-        const assistantMsg: Message = {
-          id: Date.now() + 1,
-          role: 'model',
-          content: data.response,
-          createdAt: new Date().toISOString(),
-        };
-        setMessages(prev => [...prev, assistantMsg]);
       }
+
+      const assistantMsg: Message = {
+        id: Date.now() + 1,
+        role: 'model',
+        content: data.response,
+        createdAt: new Date().toISOString(),
+      };
+      setMessages(prev => [...prev, assistantMsg]);
     } catch (err: any) {
       setError(err.message);
     } finally {

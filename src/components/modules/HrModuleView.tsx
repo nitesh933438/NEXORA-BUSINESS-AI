@@ -146,11 +146,13 @@ export const HrModuleView: React.FC = () => {
         ].map((tab) => (
           <button
             key={tab.id}
+            role="tab"
+            aria-selected={activeTab === tab.id}
             onClick={() => setActiveTab(tab.id as SubTab)}
             className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
               activeTab === tab.id
                 ? 'bg-violet-600 text-white'
-                : 'bg-white dark:bg-[#111827] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-violet-500/40'
+                : 'nx-surface bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-violet-500/40'
             }`}
           >
             <tab.icon className="w-3.5 h-3.5" />
@@ -162,7 +164,7 @@ export const HrModuleView: React.FC = () => {
       {feedbackSuccess && (
         <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-600 dark:text-emerald-400 flex items-center justify-between">
           <span>{feedbackSuccess}</span>
-          <button onClick={() => setFeedbackSuccess(null)}><X className="w-4 h-4" /></button>
+          <button onClick={() => setFeedbackSuccess(null)} aria-label="Dismiss notification"><X className="w-4 h-4" /></button>
         </div>
       )}
 
@@ -178,45 +180,62 @@ export const HrModuleView: React.FC = () => {
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 placeholder="Search by name, code, designation..."
-                className="w-full pl-9 pr-3 py-2 text-xs rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white"
+                aria-label="Search employees"
+                className="nx-input w-full pl-9 pr-3 py-2 text-xs rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white"
               />
             </div>
             
             <select
+              aria-label="Filter by department"
               value={deptFilter}
               onChange={(e) => setDeptFilter(e.target.value)}
-              className="px-3 py-2 text-xs rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800"
+              className="nx-select px-3 py-2 text-xs rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 cursor-pointer"
             >
-              <option value="all">All Departments</option>
+              <option value="all" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                All Departments
+              </option>
               {departments.map((d: any) => (
-                <option key={d.id} value={d.id}>{d.name}</option>
+                <option key={d.id} value={d.id} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                  {d.name}
+                </option>
               ))}
             </select>
 
             <select
+              aria-label="Filter by employee status"
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
-              className="px-3 py-2 text-xs rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800"
+              className="nx-select px-3 py-2 text-xs rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 cursor-pointer"
             >
-              <option value="all">All Status</option>
-              <option value="active">Active</option>
-              <option value="inactive">Inactive</option>
-              <option value="on_leave">On Leave</option>
-              <option value="terminated">Terminated</option>
+              <option value="all" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                All Status
+              </option>
+              <option value="active" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                Active
+              </option>
+              <option value="inactive" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                Inactive
+              </option>
+              <option value="on_leave" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                On Leave
+              </option>
+              <option value="terminated" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100">
+                Terminated
+              </option>
             </select>
           </div>
 
           {/* Grid */}
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {filteredEmployees.length === 0 ? (
-              <div className="col-span-full py-12 text-center bg-white dark:bg-[#111827] rounded-xl border border-dashed border-slate-300 dark:border-slate-700">
+              <div className="nx-surface col-span-full py-12 text-center bg-white dark:bg-slate-900 rounded-xl border border-dashed border-slate-300 dark:border-slate-700">
                 <Users className="w-8 h-8 text-slate-400 mx-auto mb-3" />
                 <p className="text-sm font-medium text-slate-600 dark:text-slate-400">No employees found matching your filters.</p>
-                <button onClick={openCreateModal} className="mt-2 text-xs text-violet-600 hover:underline">Add your first employee</button>
+                <button onClick={openCreateModal} className="mt-2 text-xs text-violet-600 dark:text-violet-400 hover:underline">Add your first employee</button>
               </div>
             ) : (
               filteredEmployees.map((emp: any) => (
-                <div key={emp.id} className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 hover:border-violet-500/30 transition-all group">
+                <div key={emp.id} className="nx-surface p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-violet-500/30 transition-all group">
                   <div className="flex items-start justify-between mb-4">
                     <div className="flex items-center gap-3">
                       <div className="w-12 h-12 rounded-full bg-violet-100 dark:bg-violet-900/30 flex items-center justify-center text-violet-600 dark:text-violet-400 font-bold text-lg">
@@ -281,7 +300,7 @@ export const HrModuleView: React.FC = () => {
               departments.map((dept: any) => {
                 const count = employees.filter((e: any) => e.departmentId === dept.id).length;
                 return (
-                  <div key={dept.id} className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
+                  <div key={dept.id} className="nx-surface p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                     <h4 className="font-display text-sm font-bold text-slate-900 dark:text-white mb-1">{dept.name}</h4>
                     <p className="text-[11px] text-slate-500 line-clamp-2 mb-3">{dept.description || 'No description'}</p>
                     <div className="flex items-center justify-between mt-auto">
@@ -300,14 +319,19 @@ export const HrModuleView: React.FC = () => {
 
       {/* Create Employee Modal */}
       {modalOpen && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-          <div className="bg-white dark:bg-[#111827] rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-2xl overflow-hidden shadow-2xl animate-in fade-in zoom-in duration-200">
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label={editingEmp ? 'Edit Employee' : 'New Employee Onboarding'}
+        >
+          <div className="nx-surface bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 w-full max-w-2xl overflow-hidden shadow-2xl animate-in fade-in zoom-in duration-200">
             <form onSubmit={handleSaveEmployee}>
               <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between bg-slate-50/50 dark:bg-slate-900/50">
                 <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
                   {editingEmp ? 'Edit Employee' : 'New Employee Onboarding'}
                 </h3>
-                <button type="button" onClick={() => setStatusModalOpen(false)} className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-white">
+                <button type="button" onClick={() => setStatusModalOpen(false)} aria-label="Close modal" className="min-w-[36px] min-h-[36px] inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white">
                   <X className="w-5 h-5" />
                 </button>
               </div>

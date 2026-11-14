@@ -7,6 +7,17 @@ interface RateBucket {
 }
 
 const buckets = new Map<string, RateBucket>();
+const MAX_BUCKETS = 5000;
+
+function cleanupExpiredBuckets(now: number) {
+  if (buckets.size > MAX_BUCKETS) {
+    for (const [k, v] of buckets.entries()) {
+      if (now > v.resetAt) {
+        buckets.delete(k);
+      }
+    }
+  }
+}
 
 export function createRateLimiter(options: {
   windowMs: number;
@@ -15,6 +26,7 @@ export function createRateLimiter(options: {
 }) {
   return (req: Request, res: Response, next: NextFunction) => {
     const now = Date.now();
+    cleanupExpiredBuckets(now);
     // Use Express's proxy-aware IP resolution; do not trust arbitrary X-Forwarded-For values.
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown-ip';
     const key = `${options.scope}:${clientIp}`;

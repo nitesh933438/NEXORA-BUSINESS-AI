@@ -39,18 +39,214 @@ export function getCurrentPeriodKey(date = new Date()): string {
   return `${y}-${m}`;
 }
 
-// ============================================================================
-// 1. SAAS PLANS WORKFLOWS
-// ============================================================================
+export const DEFAULT_SAAS_PLANS: Array<{
+  key: PlanKey;
+  name: string;
+  description: string;
+  monthlyPrice: string;
+  annualPrice: string;
+  currency: string;
+  trialDays: number;
+  maxUsers: number;
+  aiRequestsQuota: number;
+  aiTokensQuota: number;
+  whatsappMessagesQuota: number;
+  automationExecutionsQuota: number;
+  campaignsQuota: number;
+  storageMbQuota: number;
+  features: string[];
+  isActive: boolean;
+  isPublic: boolean;
+  version: number;
+  sortOrder: number;
+}> = [
+  {
+    key: 'free',
+    name: 'Free',
+    description: 'Essential CRM, invoicing, and task management for early-stage teams.',
+    monthlyPrice: '0.00',
+    annualPrice: '0.00',
+    currency: 'INR',
+    trialDays: 0,
+    maxUsers: 2,
+    aiRequestsQuota: 50,
+    aiTokensQuota: 25000,
+    whatsappMessagesQuota: 0,
+    automationExecutionsQuota: 50,
+    campaignsQuota: 2,
+    storageMbQuota: 500,
+    features: ['crm_basic', 'invoicing', 'tasks'],
+    isActive: true,
+    isPublic: true,
+    version: 1,
+    sortOrder: 1,
+  },
+  {
+    key: 'starter',
+    name: 'Starter',
+    description:
+      'Core business operations, GST invoicing, leads, inventory, and AI assistance for growing SMBs.',
+    monthlyPrice: '1499.00',
+    annualPrice: '14990.00',
+    currency: 'INR',
+    trialDays: 14,
+    maxUsers: 10,
+    aiRequestsQuota: 500,
+    aiTokensQuota: 250000,
+    whatsappMessagesQuota: 1000,
+    automationExecutionsQuota: 1000,
+    campaignsQuota: 10,
+    storageMbQuota: 5000,
+    features: [
+      'crm_basic',
+      'crm_advanced',
+      'leads',
+      'sales_orders',
+      'inventory',
+      'invoicing',
+      'quotations',
+      'expenses',
+      'tasks',
+      'projects',
+      'ai_assistant_basic',
+      'whatsapp_inbox',
+      'email_campaigns',
+    ],
+    isActive: true,
+    isPublic: true,
+    version: 1,
+    sortOrder: 2,
+  },
+  {
+    key: 'professional',
+    name: 'Professional',
+    description:
+      'Full-suite AI Business OS with multi-warehouse inventory, HR & attendance, WhatsApp campaigns, and visual workflow automation.',
+    monthlyPrice: '3999.00',
+    annualPrice: '39990.00',
+    currency: 'INR',
+    trialDays: 14,
+    maxUsers: 50,
+    aiRequestsQuota: 2500,
+    aiTokensQuota: 1000000,
+    whatsappMessagesQuota: 10000,
+    automationExecutionsQuota: 10000,
+    campaignsQuota: 50,
+    storageMbQuota: 25000,
+    features: [
+      'crm_basic',
+      'crm_advanced',
+      'leads',
+      'sales_orders',
+      'inventory',
+      'multi_warehouse',
+      'procurement',
+      'invoicing',
+      'quotations',
+      'expenses',
+      'accounting',
+      'hr_attendance',
+      'projects',
+      'tasks',
+      'ai_assistant_basic',
+      'ai_assistant_full',
+      'whatsapp_inbox',
+      'whatsapp_campaigns',
+      'email_campaigns',
+      'visual_automation',
+      'advanced_analytics',
+    ],
+    isActive: true,
+    isPublic: true,
+    version: 1,
+    sortOrder: 3,
+  },
+  {
+    key: 'enterprise',
+    name: 'Enterprise',
+    description:
+      'Unlimited enterprise scale with custom webhooks, dedicated account management, SSO governance, and high-volume AI & messaging.',
+    monthlyPrice: '9999.00',
+    annualPrice: '99990.00',
+    currency: 'INR',
+    trialDays: 14,
+    maxUsers: 500,
+    aiRequestsQuota: 25000,
+    aiTokensQuota: 10000000,
+    whatsappMessagesQuota: 100000,
+    automationExecutionsQuota: 100000,
+    campaignsQuota: 500,
+    storageMbQuota: 100000,
+    features: [
+      'crm_basic',
+      'crm_advanced',
+      'leads',
+      'sales_orders',
+      'inventory',
+      'multi_warehouse',
+      'procurement',
+      'invoicing',
+      'quotations',
+      'expenses',
+      'accounting',
+      'hr_attendance',
+      'projects',
+      'tasks',
+      'ai_assistant_basic',
+      'ai_assistant_full',
+      'whatsapp_inbox',
+      'whatsapp_campaigns',
+      'email_campaigns',
+      'visual_automation',
+      'advanced_analytics',
+      'custom_webhooks',
+      'dedicated_account_manager',
+      'sso_audit_logs',
+      'custom_integrations',
+    ],
+    isActive: true,
+    isPublic: true,
+    version: 1,
+    sortOrder: 4,
+  },
+];
 
-export async function getPublicPlansWorkflow(): Promise<SaaSPlan[]> {
-  const plans = await db
-    .select()
-    .from(saasPlans)
-    .where(and(eq(saasPlans.isActive, true), eq(saasPlans.isPublic, true)))
-    .orderBy(asc(saasPlans.sortOrder));
+const PLAN_TIER_RANK: Record<string, number> = {
+  free: 0,
+  starter: 1,
+  professional: 2,
+  enterprise: 3,
+};
 
-  return plans.map((p) => ({
+function assertNoTenantOverride(orgId: number, payload: unknown): void {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return;
+  const record = payload as Record<string, unknown>;
+  if (
+    (record.organizationId !== undefined && Number(record.organizationId) !== orgId) ||
+    (record.organization_id !== undefined && Number(record.organization_id) !== orgId)
+  ) {
+    throw new AppSecurityError(
+      400,
+      'TENANT_OVERRIDE_FORBIDDEN',
+      'Client payload must not override organizationId.'
+    );
+  }
+}
+
+function mapPlanRowToDto(p: typeof saasPlans.$inferSelect): SaaSPlan {
+  let parsedFeatures: string[] = [];
+  try {
+    const raw = JSON.parse(p.featuresJson || '[]');
+    if (Array.isArray(raw)) {
+      parsedFeatures = raw.filter(
+        (item): item is string => typeof item === 'string' && item.trim().length > 0
+      );
+    }
+  } catch {
+    parsedFeatures = [];
+  }
+
+  return {
     id: p.id,
     key: p.key as PlanKey,
     name: p.name,
@@ -66,14 +262,164 @@ export async function getPublicPlansWorkflow(): Promise<SaaSPlan[]> {
     automationExecutionsQuota: p.automationExecutionsQuota,
     campaignsQuota: p.campaignsQuota,
     storageMbQuota: p.storageMbQuota,
-    features: JSON.parse(p.featuresJson || '[]'),
+    features: parsedFeatures,
     isActive: p.isActive,
     isPublic: p.isPublic,
     version: p.version,
     sortOrder: p.sortOrder,
     createdAt: p.createdAt?.toISOString(),
     updatedAt: p.updatedAt?.toISOString(),
-  }));
+  };
+}
+
+/**
+ * Idempotently seeds the four canonical SaaS plans (Free, Starter, Professional, Enterprise).
+ * Uses ON CONFLICT (key) DO NOTHING so existing plan IDs, custom plans, and Super Admin
+ * customizations are preserved without ever resetting or overwriting existing rows.
+ */
+export async function ensureDefaultSaaSPlansSeeded(): Promise<void> {
+  await db
+    .insert(saasPlans)
+    .values(
+      DEFAULT_SAAS_PLANS.map((plan) => ({
+        key: plan.key,
+        name: plan.name,
+        description: plan.description,
+        monthlyPrice: plan.monthlyPrice,
+        annualPrice: plan.annualPrice,
+        currency: plan.currency,
+        trialDays: plan.trialDays,
+        maxUsers: plan.maxUsers,
+        aiRequestsQuota: plan.aiRequestsQuota,
+        aiTokensQuota: plan.aiTokensQuota,
+        whatsappMessagesQuota: plan.whatsappMessagesQuota,
+        automationExecutionsQuota: plan.automationExecutionsQuota,
+        campaignsQuota: plan.campaignsQuota,
+        storageMbQuota: plan.storageMbQuota,
+        featuresJson: JSON.stringify(plan.features),
+        isActive: plan.isActive,
+        isPublic: plan.isPublic,
+        version: plan.version,
+        sortOrder: plan.sortOrder,
+      }))
+    )
+    .onConflictDoNothing({ target: saasPlans.key });
+}
+
+async function reconcileSubscriptionLifecycleState(
+  sub: typeof subscriptions.$inferSelect
+): Promise<typeof subscriptions.$inferSelect> {
+  const now = new Date();
+
+  // 1. Trial expiration check
+  if (sub.status === 'trialing' && sub.trialEnd && now > new Date(sub.trialEnd)) {
+    const [expiredTrialSub] = await db
+      .update(subscriptions)
+      .set({
+        status: 'expired',
+        endedAt: now,
+        updatedAt: now,
+      })
+      .where(and(eq(subscriptions.id, sub.id), eq(subscriptions.organizationId, sub.organizationId)))
+      .returning();
+
+    if (expiredTrialSub) {
+      await db.insert(saasSubscriptionAuditLogs).values({
+        organizationId: sub.organizationId,
+        actorUserId: null,
+        actorEmail: 'system@nexora.ai',
+        action: 'trial_expired',
+        detailsJson: JSON.stringify({
+          previousPlanName: sub.planName,
+          trialEnd: sub.trialEnd.toISOString(),
+          expiredAt: now.toISOString(),
+        }),
+      });
+      return expiredTrialSub;
+    }
+  }
+
+  // 2. Past-due grace period expiration check
+  if (sub.status === 'past_due' && (!sub.gracePeriodEnd || now > new Date(sub.gracePeriodEnd))) {
+    const [expiredPastDueSub] = await db
+      .update(subscriptions)
+      .set({
+        status: 'expired',
+        endedAt: now,
+        updatedAt: now,
+      })
+      .where(and(eq(subscriptions.id, sub.id), eq(subscriptions.organizationId, sub.organizationId)))
+      .returning();
+
+    if (expiredPastDueSub) {
+      await db.insert(saasSubscriptionAuditLogs).values({
+        organizationId: sub.organizationId,
+        actorUserId: null,
+        actorEmail: 'system@nexora.ai',
+        action: 'grace_period_expired',
+        detailsJson: JSON.stringify({
+          previousPlanName: sub.planName,
+          gracePeriodEnd: sub.gracePeriodEnd?.toISOString() || null,
+          expiredAt: now.toISOString(),
+        }),
+      });
+      return expiredPastDueSub;
+    }
+  }
+
+  // 3. Scheduled period-end cancellation transition
+  if (
+    sub.status === 'active' &&
+    sub.cancelAtPeriodEnd &&
+    sub.currentPeriodEnd &&
+    now > new Date(sub.currentPeriodEnd)
+  ) {
+    const [freePlan] = await db
+      .select()
+      .from(saasPlans)
+      .where(eq(saasPlans.key, 'free'))
+      .limit(1);
+
+    const [endedSub] = await db
+      .update(subscriptions)
+      .set({
+        status: 'cancelled',
+        planId: freePlan ? freePlan.id : null,
+        planName: freePlan ? freePlan.name : 'Free',
+        amount: '0.00',
+        cancelAtPeriodEnd: false,
+        endedAt: now,
+        updatedAt: now,
+      })
+      .where(and(eq(subscriptions.id, sub.id), eq(subscriptions.organizationId, sub.organizationId)))
+      .returning();
+
+    if (endedSub) {
+      await db
+        .update(organizations)
+        .set({ tier: freePlan ? freePlan.name : 'Free' })
+        .where(eq(organizations.id, sub.organizationId));
+      return endedSub;
+    }
+  }
+
+  return sub;
+}
+
+// ============================================================================
+// 1. SAAS PLANS WORKFLOWS
+// ============================================================================
+
+export async function getPublicPlansWorkflow(): Promise<SaaSPlan[]> {
+  await ensureDefaultSaaSPlansSeeded();
+
+  const plans = await db
+    .select()
+    .from(saasPlans)
+    .where(and(eq(saasPlans.isActive, true), eq(saasPlans.isPublic, true)))
+    .orderBy(asc(saasPlans.sortOrder));
+
+  return plans.map(mapPlanRowToDto);
 }
 
 export async function getSuperAdminPlansWorkflow(adminUserId: number): Promise<SaaSPlan[]> {
@@ -92,32 +438,11 @@ export async function getSuperAdminPlansWorkflow(adminUserId: number): Promise<S
     );
   }
 
+  await ensureDefaultSaaSPlansSeeded();
+
   const plans = await db.select().from(saasPlans).orderBy(asc(saasPlans.sortOrder));
 
-  return plans.map((p) => ({
-    id: p.id,
-    key: p.key as PlanKey,
-    name: p.name,
-    description: p.description,
-    monthlyPrice: p.monthlyPrice,
-    annualPrice: p.annualPrice,
-    currency: p.currency,
-    trialDays: p.trialDays,
-    maxUsers: p.maxUsers,
-    aiRequestsQuota: p.aiRequestsQuota,
-    aiTokensQuota: p.aiTokensQuota,
-    whatsappMessagesQuota: p.whatsappMessagesQuota,
-    automationExecutionsQuota: p.automationExecutionsQuota,
-    campaignsQuota: p.campaignsQuota,
-    storageMbQuota: p.storageMbQuota,
-    features: JSON.parse(p.featuresJson || '[]'),
-    isActive: p.isActive,
-    isPublic: p.isPublic,
-    version: p.version,
-    sortOrder: p.sortOrder,
-    createdAt: p.createdAt?.toISOString(),
-    updatedAt: p.updatedAt?.toISOString(),
-  }));
+  return plans.map(mapPlanRowToDto);
 }
 
 export async function upsertPlanWorkflow(
@@ -158,60 +483,83 @@ export async function upsertPlanWorkflow(
     );
   }
 
-  const sanitizedKey = sanitizeText(planData.key.trim().toLowerCase());
-  const sanitizedName = sanitizeText(planData.name.trim());
-  const featuresJson = JSON.stringify(planData.features || []);
+  await ensureDefaultSaaSPlansSeeded();
 
+  const sanitizedKey = sanitizeText(String(planData.key || '').trim().toLowerCase(), 64);
+  const sanitizedName = sanitizeText(String(planData.name || '').trim(), 120);
+  if (!sanitizedKey || !sanitizedName) {
+    throw new AppSecurityError(400, 'INVALID_PLAN_DATA', 'Plan key and name are required.');
+  }
+
+  const monthlyNum = Number(planData.monthlyPrice ?? 0);
+  const annualNum = Number(planData.annualPrice ?? 0);
+  if (!Number.isFinite(monthlyNum) || monthlyNum < 0 || !Number.isFinite(annualNum) || annualNum < 0) {
+    throw new AppSecurityError(400, 'INVALID_PLAN_PRICE', 'Plan prices must be non-negative numbers.');
+  }
+
+  const normalizedFeatures = Array.isArray(planData.features)
+    ? planData.features.filter((f): f is string => typeof f === 'string' && f.trim().length > 0)
+    : undefined;
+
+  let existing: typeof saasPlans.$inferSelect | undefined;
   if (planData.id) {
-    // Update existing plan and increment version
-    const [existing] = await db
+    [existing] = await db
       .select()
       .from(saasPlans)
       .where(eq(saasPlans.id, planData.id))
       .limit(1);
-
     if (!existing) {
       throw new AppSecurityError(404, 'NOT_FOUND', 'Plan not found.');
     }
+  } else {
+    [existing] = await db
+      .select()
+      .from(saasPlans)
+      .where(eq(saasPlans.key, sanitizedKey))
+      .limit(1);
+  }
 
+  if (existing) {
     const [updated] = await db
       .update(saasPlans)
       .set({
         name: sanitizedName,
-        description: planData.description ? sanitizeText(planData.description) : existing.description,
-        monthlyPrice: String(planData.monthlyPrice),
-        annualPrice: String(planData.annualPrice),
-        currency: planData.currency || existing.currency,
+        description:
+          planData.description !== undefined ? sanitizeText(planData.description, 500) : existing.description,
+        monthlyPrice: monthlyNum.toFixed(2),
+        annualPrice: annualNum.toFixed(2),
+        currency: planData.currency ? sanitizeText(planData.currency, 10).toUpperCase() : existing.currency,
         trialDays: planData.trialDays ?? existing.trialDays,
         maxUsers: planData.maxUsers ?? existing.maxUsers,
         aiRequestsQuota: planData.aiRequestsQuota ?? existing.aiRequestsQuota,
         aiTokensQuota: planData.aiTokensQuota ?? existing.aiTokensQuota,
         whatsappMessagesQuota: planData.whatsappMessagesQuota ?? existing.whatsappMessagesQuota,
-        automationExecutionsQuota: planData.automationExecutionsQuota ?? existing.automationExecutionsQuota,
+        automationExecutionsQuota:
+          planData.automationExecutionsQuota ?? existing.automationExecutionsQuota,
         campaignsQuota: planData.campaignsQuota ?? existing.campaignsQuota,
         storageMbQuota: planData.storageMbQuota ?? existing.storageMbQuota,
-        featuresJson,
+        featuresJson:
+          normalizedFeatures !== undefined ? JSON.stringify(normalizedFeatures) : existing.featuresJson,
         isActive: planData.isActive ?? existing.isActive,
         isPublic: planData.isPublic ?? existing.isPublic,
         sortOrder: planData.sortOrder ?? existing.sortOrder,
         version: existing.version + 1,
         updatedAt: new Date(),
       })
-      .where(eq(saasPlans.id, planData.id))
+      .where(eq(saasPlans.id, existing.id))
       .returning();
 
     return updated;
   } else {
-    // Insert new plan
     const [created] = await db
       .insert(saasPlans)
       .values({
         key: sanitizedKey,
         name: sanitizedName,
-        description: planData.description ? sanitizeText(planData.description) : '',
-        monthlyPrice: String(planData.monthlyPrice),
-        annualPrice: String(planData.annualPrice),
-        currency: planData.currency || 'INR',
+        description: planData.description ? sanitizeText(planData.description, 500) : '',
+        monthlyPrice: monthlyNum.toFixed(2),
+        annualPrice: annualNum.toFixed(2),
+        currency: planData.currency ? sanitizeText(planData.currency, 10).toUpperCase() : 'INR',
         trialDays: planData.trialDays ?? 14,
         maxUsers: planData.maxUsers ?? 2,
         aiRequestsQuota: planData.aiRequestsQuota ?? 50,
@@ -220,7 +568,7 @@ export async function upsertPlanWorkflow(
         automationExecutionsQuota: planData.automationExecutionsQuota ?? 50,
         campaignsQuota: planData.campaignsQuota ?? 2,
         storageMbQuota: planData.storageMbQuota ?? 500,
-        featuresJson,
+        featuresJson: JSON.stringify(normalizedFeatures ?? []),
         isActive: planData.isActive ?? true,
         isPublic: planData.isPublic ?? true,
         sortOrder: planData.sortOrder ?? 0,
@@ -240,6 +588,10 @@ export async function getOrgSubscriptionBundleWorkflow(
   orgId: number,
   userId: number
 ): Promise<SubscriptionBundle> {
+  if (!Number.isSafeInteger(orgId) || orgId <= 0) {
+    throw new AppSecurityError(400, 'INVALID_ORG_ID', 'Invalid organization ID.');
+  }
+
   // Verify tenant membership
   const [membership] = await db
     .select()
@@ -261,6 +613,8 @@ export async function getOrgSubscriptionBundleWorkflow(
     );
   }
 
+  await ensureDefaultSaaSPlansSeeded();
+
   // 1. Fetch organization subscription
   let [sub] = await db
     .select()
@@ -268,7 +622,7 @@ export async function getOrgSubscriptionBundleWorkflow(
     .where(eq(subscriptions.organizationId, orgId))
     .limit(1);
 
-  // If no subscription record exists yet for some reason, initialize free default
+  // If no subscription record exists yet, initialize Free default idempotently without duplicates
   if (!sub) {
     const [freePlan] = await db
       .select()
@@ -276,6 +630,7 @@ export async function getOrgSubscriptionBundleWorkflow(
       .where(eq(saasPlans.key, 'free'))
       .limit(1);
 
+    const now = new Date();
     const renewsDate = new Date();
     renewsDate.setFullYear(renewsDate.getFullYear() + 1);
 
@@ -288,14 +643,20 @@ export async function getOrgSubscriptionBundleWorkflow(
         billingCycle: 'annual',
         status: 'active',
         amount: '0.00',
-        currency: 'INR',
+        currency: freePlan ? freePlan.currency : 'INR',
         renewsAt: renewsDate.toISOString(),
-        currentPeriodStart: new Date(),
+        currentPeriodStart: now,
         currentPeriodEnd: renewsDate,
+      })
+      .onConflictDoUpdate({
+        target: subscriptions.organizationId,
+        set: { updatedAt: now },
       })
       .returning();
 
     sub = createdSub;
+  } else {
+    sub = await reconcileSubscriptionLifecycleState(sub);
   }
 
   // 2. Fetch active plan details
@@ -303,61 +664,31 @@ export async function getOrgSubscriptionBundleWorkflow(
   if (sub.planId) {
     const [p] = await db.select().from(saasPlans).where(eq(saasPlans.id, sub.planId)).limit(1);
     if (p) {
-      plan = {
-        id: p.id,
-        key: p.key as PlanKey,
-        name: p.name,
-        description: p.description,
-        monthlyPrice: p.monthlyPrice,
-        annualPrice: p.annualPrice,
-        currency: p.currency,
-        trialDays: p.trialDays,
-        maxUsers: p.maxUsers,
-        aiRequestsQuota: p.aiRequestsQuota,
-        aiTokensQuota: p.aiTokensQuota,
-        whatsappMessagesQuota: p.whatsappMessagesQuota,
-        automationExecutionsQuota: p.automationExecutionsQuota,
-        campaignsQuota: p.campaignsQuota,
-        storageMbQuota: p.storageMbQuota,
-        features: JSON.parse(p.featuresJson || '[]'),
-        isActive: p.isActive,
-        isPublic: p.isPublic,
-        version: p.version,
-        sortOrder: p.sortOrder,
-      };
+      plan = mapPlanRowToDto(p);
     }
   }
 
   // Fallback plan lookup by name if planId was null
-  if (!plan) {
+  if (!plan && sub.planName) {
     const [p] = await db
       .select()
       .from(saasPlans)
       .where(eq(saasPlans.name, sub.planName))
       .limit(1);
     if (p) {
-      plan = {
-        id: p.id,
-        key: p.key as PlanKey,
-        name: p.name,
-        description: p.description,
-        monthlyPrice: p.monthlyPrice,
-        annualPrice: p.annualPrice,
-        currency: p.currency,
-        trialDays: p.trialDays,
-        maxUsers: p.maxUsers,
-        aiRequestsQuota: p.aiRequestsQuota,
-        aiTokensQuota: p.aiTokensQuota,
-        whatsappMessagesQuota: p.whatsappMessagesQuota,
-        automationExecutionsQuota: p.automationExecutionsQuota,
-        campaignsQuota: p.campaignsQuota,
-        storageMbQuota: p.storageMbQuota,
-        features: JSON.parse(p.featuresJson || '[]'),
-        isActive: p.isActive,
-        isPublic: p.isPublic,
-        version: p.version,
-        sortOrder: p.sortOrder,
-      };
+      plan = mapPlanRowToDto(p);
+    }
+  }
+
+  // Fallback to Free plan if legacy planName (e.g. 'Growth OS') was not found
+  if (!plan) {
+    const [freePlan] = await db
+      .select()
+      .from(saasPlans)
+      .where(eq(saasPlans.key, 'free'))
+      .limit(1);
+    if (freePlan) {
+      plan = mapPlanRowToDto(freePlan);
     }
   }
 
@@ -610,8 +941,14 @@ export async function getOrgSubscriptionBundleWorkflow(
 export async function startFreeTrialWorkflow(
   orgId: number,
   userId: number,
-  targetPlanKey: PlanKey
+  targetPlanKey: PlanKey,
+  rawPayload?: Record<string, unknown>
 ) {
+  if (!Number.isSafeInteger(orgId) || orgId <= 0) {
+    throw new AppSecurityError(400, 'INVALID_ORG_ID', 'Invalid organization ID.');
+  }
+  assertNoTenantOverride(orgId, rawPayload);
+
   // Check membership and role: only owner or admin can initiate trials/subscriptions
   const [membership] = await db
     .select()
@@ -633,15 +970,27 @@ export async function startFreeTrialWorkflow(
     );
   }
 
-  // Find requested plan
+  await ensureDefaultSaaSPlansSeeded();
+
+  const normalizedKey = sanitizeText(String(targetPlanKey || '').trim().toLowerCase(), 64) as PlanKey;
+  if (!normalizedKey) {
+    throw new AppSecurityError(400, 'INVALID_PLAN_KEY', 'A valid subscription plan key is required.');
+  }
+
+  // If the user selected the Free plan from the UI, handle as a downgrade to Free
+  if (normalizedKey === 'free') {
+    return await changeSubscriptionPlanWorkflow(orgId, userId, { planKey: 'free' });
+  }
+
+  // Find requested plan (must exist and be active)
   const [targetPlan] = await db
     .select()
     .from(saasPlans)
-    .where(and(eq(saasPlans.key, targetPlanKey), eq(saasPlans.isActive, true)))
+    .where(and(eq(saasPlans.key, normalizedKey), eq(saasPlans.isActive, true)))
     .limit(1);
 
   if (!targetPlan) {
-    throw new AppSecurityError(404, 'NOT_FOUND', 'Requested subscription plan does not exist.');
+    throw new AppSecurityError(404, 'NOT_FOUND', 'Requested subscription plan does not exist or is inactive.');
   }
 
   // Check existing subscription
@@ -651,12 +1000,30 @@ export async function startFreeTrialWorkflow(
     .where(eq(subscriptions.organizationId, orgId))
     .limit(1);
 
-  if (existingSub && existingSub.trialEnd && new Date(existingSub.trialEnd) > new Date()) {
-    throw new AppSecurityError(
-      400,
-      'ALREADY_TRIALING',
-      `Your organization is already on an active trial until ${new Date(existingSub.trialEnd).toLocaleDateString()}.`
-    );
+  if (existingSub) {
+    // Prevent duplicate trials: block if currently trialing or if organization already used a trial
+    if (
+      existingSub.status === 'trialing' ||
+      existingSub.trialStart !== null ||
+      existingSub.trialEnd !== null
+    ) {
+      throw new AppSecurityError(
+        400,
+        'ALREADY_TRIALING',
+        existingSub.trialEnd && new Date(existingSub.trialEnd) > new Date()
+          ? `Your organization is already on an active trial until ${new Date(existingSub.trialEnd).toLocaleDateString()}.`
+          : 'Your organization has already utilized its free trial period. Please upgrade to a paid plan.'
+      );
+    }
+
+    // Prevent starting a trial if already on an active paid subscription
+    if (existingSub.status === 'active' && parseFloat(existingSub.amount || '0') > 0) {
+      throw new AppSecurityError(
+        400,
+        'ALREADY_SUBSCRIBED',
+        'Your organization already has an active paid subscription.'
+      );
+    }
   }
 
   const trialDays = targetPlan.trialDays > 0 ? targetPlan.trialDays : 14;
@@ -666,11 +1033,26 @@ export async function startFreeTrialWorkflow(
 
   const renewsAt = trialEnd.toISOString();
 
-  let updatedSub;
-  if (existingSub) {
-    [updatedSub] = await db
-      .update(subscriptions)
-      .set({
+  const [updatedSub] = await db
+    .insert(subscriptions)
+    .values({
+      organizationId: orgId,
+      planId: targetPlan.id,
+      planName: targetPlan.name,
+      billingCycle: 'monthly',
+      status: 'trialing',
+      amount: '0.00',
+      currency: targetPlan.currency,
+      trialStart,
+      trialEnd,
+      currentPeriodStart: trialStart,
+      currentPeriodEnd: trialEnd,
+      renewsAt,
+      cancelAtPeriodEnd: false,
+    })
+    .onConflictDoUpdate({
+      target: subscriptions.organizationId,
+      set: {
         planId: targetPlan.id,
         planName: targetPlan.name,
         status: 'trialing',
@@ -682,30 +1064,14 @@ export async function startFreeTrialWorkflow(
         currentPeriodEnd: trialEnd,
         renewsAt,
         cancelAtPeriodEnd: false,
+        canceledAt: null,
+        endedAt: null,
+        pausedAt: null,
+        gracePeriodEnd: null,
         updatedAt: new Date(),
-      })
-      .where(eq(subscriptions.id, existingSub.id))
-      .returning();
-  } else {
-    [updatedSub] = await db
-      .insert(subscriptions)
-      .values({
-        organizationId: orgId,
-        planId: targetPlan.id,
-        planName: targetPlan.name,
-        billingCycle: 'monthly',
-        status: 'trialing',
-        amount: '0.00',
-        currency: targetPlan.currency,
-        trialStart,
-        trialEnd,
-        currentPeriodStart: trialStart,
-        currentPeriodEnd: trialEnd,
-        renewsAt,
-        cancelAtPeriodEnd: false,
-      })
-      .returning();
-  }
+      },
+    })
+    .returning();
 
   // Update organization tier
   await db
@@ -750,8 +1116,18 @@ export async function createSubscriptionCheckoutOrderWorkflow(
     planKey: PlanKey;
     billingCycle: BillingCycle;
     provider?: 'razorpay' | 'stripe';
+    organizationId?: number;
+    organization_id?: number;
+    amount?: unknown;
+    price?: unknown;
+    planId?: unknown;
   }
 ) {
+  if (!Number.isSafeInteger(orgId) || orgId <= 0) {
+    throw new AppSecurityError(400, 'INVALID_ORG_ID', 'Invalid organization ID.');
+  }
+  assertNoTenantOverride(orgId, params);
+
   const [membership] = await db
     .select()
     .from(organizationMemberships)
@@ -772,10 +1148,30 @@ export async function createSubscriptionCheckoutOrderWorkflow(
     );
   }
 
+  if (!['monthly', 'annual'].includes(params.billingCycle)) {
+    throw new AppSecurityError(
+      400,
+      'INVALID_BILLING_CYCLE',
+      'Billing cycle must be either "monthly" or "annual".'
+    );
+  }
+
+  const chosenProvider = params.provider || 'razorpay';
+  if (chosenProvider !== 'razorpay') {
+    throw new AppSecurityError(
+      400,
+      'PAYMENT_PROVIDER_UNAVAILABLE',
+      'Stripe integration is not enabled for checkout in this release. Please use Razorpay.'
+    );
+  }
+
+  await ensureDefaultSaaSPlansSeeded();
+
+  const normalizedPlanKey = sanitizeText(String(params.planKey || '').trim().toLowerCase(), 64);
   const [targetPlan] = await db
     .select()
     .from(saasPlans)
-    .where(and(eq(saasPlans.key, params.planKey), eq(saasPlans.isActive, true)))
+    .where(and(eq(saasPlans.key, normalizedPlanKey), eq(saasPlans.isActive, true)))
     .limit(1);
 
   if (!targetPlan) {
@@ -788,13 +1184,13 @@ export async function createSubscriptionCheckoutOrderWorkflow(
     .where(eq(organizationBillingProfiles.organizationId, orgId))
     .limit(1);
 
-  // Calculate pricing
+  // Calculate pricing strictly from server-side plan record (never trust client-supplied prices)
   const subtotalNum =
     params.billingCycle === 'annual'
       ? parseFloat(targetPlan.annualPrice)
       : parseFloat(targetPlan.monthlyPrice);
 
-  if (subtotalNum <= 0) {
+  if (!Number.isFinite(subtotalNum) || subtotalNum <= 0) {
     throw new AppSecurityError(
       400,
       'FREE_PLAN_NO_CHECKOUT',
@@ -804,7 +1200,7 @@ export async function createSubscriptionCheckoutOrderWorkflow(
 
   // 18% GST calculation (Standard SaaS GST in India)
   const gstRate = 18.0;
-  const taxAmountNum = Math.round((subtotalNum * gstRate) / 100 * 100) / 100;
+  const taxAmountNum = Math.round(((subtotalNum * gstRate) / 100) * 100) / 100;
   const totalAmountNum = Math.round((subtotalNum + taxAmountNum) * 100) / 100;
 
   // Split into CGST (9%) + SGST (9%) for intra-state or IGST (18%)
@@ -815,10 +1211,10 @@ export async function createSubscriptionCheckoutOrderWorkflow(
 
   // Generate unique invoice number
   const year = new Date().getFullYear();
-  const randomSuffix = Math.floor(1000 + Math.random() * 9000);
+  const randomSuffix = `${Date.now().toString().slice(-4)}${Math.floor(100 + Math.random() * 900)}`;
   const invoiceNumber = `NEX-SUB-${year}-${randomSuffix}`;
 
-  // Find or create subscription
+  // Find existing subscription
   const [existingSub] = await db
     .select()
     .from(subscriptions)
@@ -833,7 +1229,6 @@ export async function createSubscriptionCheckoutOrderWorkflow(
     periodEnd.setMonth(periodEnd.getMonth() + 1);
   }
 
-  const chosenProvider = params.provider || 'razorpay';
   const paymentAdapter = getPaymentProvider(chosenProvider);
 
   // Create order with payment provider (in lowest currency unit: paise for INR)
@@ -903,6 +1298,7 @@ export async function createSubscriptionCheckoutOrderWorkflow(
       metadataJson: JSON.stringify({
         planKey: targetPlan.key,
         planName: targetPlan.name,
+        planId: targetPlan.id,
         billingCycle: params.billingCycle,
         receipt: invoiceNumber,
       }),
@@ -938,8 +1334,15 @@ export async function verifyAndActivateSubscriptionPaymentWorkflow(
     providerOrderId: string;
     providerPaymentId: string;
     providerSignature: string;
+    organizationId?: number;
+    organization_id?: number;
   }
 ) {
+  if (!Number.isSafeInteger(orgId) || orgId <= 0) {
+    throw new AppSecurityError(400, 'INVALID_ORG_ID', 'Invalid organization ID.');
+  }
+  assertNoTenantOverride(orgId, params);
+
   // Check membership
   const [membership] = await db
     .select()
@@ -960,6 +1363,8 @@ export async function verifyAndActivateSubscriptionPaymentWorkflow(
       'Access denied: Only organization Owner or Admin can confirm subscription payments.'
     );
   }
+
+  await ensureDefaultSaaSPlansSeeded();
 
   // 1. Fetch transaction and verify tenant ownership
   const [transaction] = await db
@@ -997,15 +1402,110 @@ export async function verifyAndActivateSubscriptionPaymentWorkflow(
     );
   }
 
-  // Idempotency: If already captured, return success immediately
+  // Idempotency: If this exact transaction was already captured with the same paymentId, return success
   if (transaction.status === 'captured') {
-    return { success: true, message: 'Payment already verified and active.' };
+    if (transaction.providerPaymentId && transaction.providerPaymentId !== params.providerPaymentId) {
+      throw new AppSecurityError(
+        409,
+        'PAYMENT_ALREADY_CAPTURED',
+        'This transaction has already been captured with a different payment ID.'
+      );
+    }
+    const [currentSub] = await db
+      .select()
+      .from(subscriptions)
+      .where(eq(subscriptions.organizationId, orgId))
+      .limit(1);
+    return {
+      success: true,
+      idempotent: true,
+      message: 'Payment already verified and active.',
+      subscription: currentSub,
+      transactionId: transaction.id,
+      invoiceId: transaction.invoiceId,
+    };
   }
+
   if (transaction.status !== 'pending') {
     throw new AppSecurityError(
       409,
       'PAYMENT_TRANSACTION_NOT_PENDING',
       'This payment transaction is no longer pending and cannot be activated.'
+    );
+  }
+
+  // Prevent replay of an already captured providerPaymentId across different transactions
+  const [duplicatePayment] = await db
+    .select({ id: saasPaymentTransactions.id })
+    .from(saasPaymentTransactions)
+    .where(
+      and(
+        eq(saasPaymentTransactions.provider, transaction.provider),
+        eq(saasPaymentTransactions.providerPaymentId, params.providerPaymentId),
+        eq(saasPaymentTransactions.status, 'captured')
+      )
+    )
+    .limit(1);
+
+  if (duplicatePayment && duplicatePayment.id !== transaction.id) {
+    throw new AppSecurityError(
+      409,
+      'DUPLICATE_PAYMENT_ID',
+      'This provider payment ID has already been processed for another transaction.'
+    );
+  }
+
+  // Verify linked invoice ownership and amount integrity
+  if (transaction.invoiceId) {
+    const [inv] = await db
+      .select()
+      .from(saasBillingInvoices)
+      .where(
+        and(
+          eq(saasBillingInvoices.id, transaction.invoiceId),
+          eq(saasBillingInvoices.organizationId, orgId)
+        )
+      )
+      .limit(1);
+
+    if (!inv) {
+      throw new AppSecurityError(
+        400,
+        'INVOICE_OWNERSHIP_MISMATCH',
+        'Associated billing invoice does not belong to this organization.'
+      );
+    }
+
+    if (parseFloat(inv.totalAmount) !== parseFloat(transaction.amount)) {
+      throw new AppSecurityError(
+        400,
+        'PAYMENT_AMOUNT_MISMATCH',
+        'Transaction amount does not match the authoritative invoice total.'
+      );
+    }
+  }
+
+  // Verify target plan is still active before activating subscription
+  let meta: Record<string, any> = {};
+  try {
+    meta = JSON.parse(transaction.metadataJson || '{}');
+  } catch {
+    meta = {};
+  }
+  const planKey = sanitizeText(String(meta.planKey || 'starter').toLowerCase(), 64);
+  const billingCycle: BillingCycle = meta.billingCycle === 'annual' ? 'annual' : 'monthly';
+
+  const [plan] = await db
+    .select()
+    .from(saasPlans)
+    .where(and(eq(saasPlans.key, planKey), eq(saasPlans.isActive, true)))
+    .limit(1);
+
+  if (!plan) {
+    throw new AppSecurityError(
+      400,
+      'PLAN_INACTIVE_OR_NOT_FOUND',
+      'Cannot activate subscription for an inactive or non-existent plan.'
     );
   }
 
@@ -1026,7 +1526,12 @@ export async function verifyAndActivateSubscriptionPaymentWorkflow(
         errorCode: 'SIGNATURE_VERIFICATION_FAILED',
         errorDescription: verifyResult.error || 'Cryptographic HMAC signature did not match.',
       })
-      .where(eq(saasPaymentTransactions.id, transaction.id));
+      .where(
+        and(
+          eq(saasPaymentTransactions.id, transaction.id),
+          eq(saasPaymentTransactions.organizationId, orgId)
+        )
+      );
 
     throw new AppSecurityError(
       400,
@@ -1043,36 +1548,19 @@ export async function verifyAndActivateSubscriptionPaymentWorkflow(
       providerPaymentId: params.providerPaymentId,
       providerSignature: params.providerSignature,
       metadataJson: JSON.stringify({
+        ...meta,
         verifiedAt: new Date().toISOString(),
         verifiedByUserId: userId,
       }),
     })
-    .where(eq(saasPaymentTransactions.id, transaction.id));
+    .where(
+      and(
+        eq(saasPaymentTransactions.id, transaction.id),
+        eq(saasPaymentTransactions.organizationId, orgId)
+      )
+    );
 
-  // 4. Mark platform invoice paid
-  if (transaction.invoiceId) {
-    const receiptNumber = `REC-${params.providerPaymentId.slice(-8).toUpperCase()}`;
-    await db
-      .update(saasBillingInvoices)
-      .set({
-        status: 'paid',
-        paidAt: new Date(),
-        receiptNumber,
-      })
-      .where(eq(saasBillingInvoices.id, transaction.invoiceId));
-  }
-
-  // 5. Update or create organization subscription
-  const meta = JSON.parse(transaction.metadataJson || '{}');
-  const planKey = meta.planKey || 'starter';
-  const billingCycle = (meta.billingCycle as BillingCycle) || 'monthly';
-
-  const [plan] = await db
-    .select()
-    .from(saasPlans)
-    .where(eq(saasPlans.key, planKey))
-    .limit(1);
-
+  // 4. Update or create organization subscription (idempotent on organizationId)
   const now = new Date();
   const periodEnd = new Date();
   if (billingCycle === 'annual') {
@@ -1087,13 +1575,48 @@ export async function verifyAndActivateSubscriptionPaymentWorkflow(
     .where(eq(subscriptions.organizationId, orgId))
     .limit(1);
 
-  let activeSub;
-  if (existingSub) {
-    [activeSub] = await db
-      .update(subscriptions)
-      .set({
-        planId: plan ? plan.id : existingSub.planId,
-        planName: plan ? plan.name : existingSub.planName,
+  let auditAction = 'subscribed';
+  if (existingSub && existingSub.status === 'active' && parseFloat(existingSub.amount || '0') > 0) {
+    const prevKey = existingSub.planName.trim().toLowerCase();
+    const prevRank = PLAN_TIER_RANK[prevKey] ?? 1;
+    const nextRank = PLAN_TIER_RANK[plan.key] ?? 1;
+    if (nextRank > prevRank) {
+      auditAction = 'upgraded';
+    } else if (nextRank < prevRank) {
+      auditAction = 'downgraded';
+    } else {
+      auditAction = 'renewed';
+    }
+  } else if (existingSub && existingSub.status === 'trialing') {
+    const prevKey = existingSub.planName.trim().toLowerCase();
+    const prevRank = PLAN_TIER_RANK[prevKey] ?? 1;
+    const nextRank = PLAN_TIER_RANK[plan.key] ?? 1;
+    if (nextRank > prevRank) {
+      auditAction = 'upgraded';
+    }
+  }
+
+  const [activeSub] = await db
+    .insert(subscriptions)
+    .values({
+      organizationId: orgId,
+      planId: plan.id,
+      planName: plan.name,
+      billingCycle,
+      status: 'active',
+      amount: transaction.amount,
+      currency: transaction.currency,
+      renewsAt: periodEnd.toISOString(),
+      currentPeriodStart: now,
+      currentPeriodEnd: periodEnd,
+      cancelAtPeriodEnd: false,
+      paymentProvider: transaction.provider,
+    })
+    .onConflictDoUpdate({
+      target: subscriptions.organizationId,
+      set: {
+        planId: plan.id,
+        planName: plan.name,
         billingCycle,
         status: 'active',
         amount: transaction.amount,
@@ -1107,47 +1630,53 @@ export async function verifyAndActivateSubscriptionPaymentWorkflow(
         endedAt: null,
         gracePeriodEnd: null,
         paymentProvider: transaction.provider,
-        updatedAt: new Date(),
+        updatedAt: now,
+      },
+    })
+    .returning();
+
+  // 5. Mark platform invoice paid and ensure subscriptionId is linked
+  if (transaction.invoiceId) {
+    const receiptNumber = `REC-${params.providerPaymentId.slice(-8).toUpperCase()}`;
+    await db
+      .update(saasBillingInvoices)
+      .set({
+        subscriptionId: activeSub.id,
+        status: 'paid',
+        paidAt: now,
+        receiptNumber,
       })
-      .where(eq(subscriptions.id, existingSub.id))
-      .returning();
-  } else {
-    [activeSub] = await db
-      .insert(subscriptions)
-      .values({
-        organizationId: orgId,
-        planId: plan ? plan.id : null,
-        planName: plan ? plan.name : 'Starter',
-        billingCycle,
-        status: 'active',
-        amount: transaction.amount,
-        currency: transaction.currency,
-        renewsAt: periodEnd.toISOString(),
-        currentPeriodStart: now,
-        currentPeriodEnd: periodEnd,
-        cancelAtPeriodEnd: false,
-        paymentProvider: transaction.provider,
-      })
-      .returning();
+      .where(
+        and(
+          eq(saasBillingInvoices.id, transaction.invoiceId),
+          eq(saasBillingInvoices.organizationId, orgId)
+        )
+      );
+  }
+
+  if (!transaction.subscriptionId) {
+    await db
+      .update(saasPaymentTransactions)
+      .set({ subscriptionId: activeSub.id })
+      .where(eq(saasPaymentTransactions.id, transaction.id));
   }
 
   // Update organization tier
-  if (plan) {
-    await db
-      .update(organizations)
-      .set({ tier: plan.name })
-      .where(eq(organizations.id, orgId));
-  }
+  await db
+    .update(organizations)
+    .set({ tier: plan.name })
+    .where(eq(organizations.id, orgId));
 
   // 6. Audit log
   await db.insert(saasSubscriptionAuditLogs).values({
     organizationId: orgId,
     actorUserId: userId,
     actorEmail: membership.role,
-    action: 'subscribed',
+    action: auditAction,
     detailsJson: JSON.stringify({
-      planKey,
-      planName: plan?.name,
+      previousPlanName: existingSub?.planName || null,
+      planKey: plan.key,
+      planName: plan.name,
       billingCycle,
       amount: transaction.amount,
       currency: transaction.currency,
@@ -1160,7 +1689,7 @@ export async function verifyAndActivateSubscriptionPaymentWorkflow(
   await sendSystemNotificationWorkflow(
     orgId,
     userId,
-    `Payment Successful! ${plan?.name || 'SaaS'} Plan Active`,
+    `Payment Successful! ${plan.name} Plan Active`,
     `Thank you for your payment of ${transaction.currency} ${transaction.amount}. Your subscription is active through ${periodEnd.toLocaleDateString()}.`,
     'payment'
   );
@@ -1174,14 +1703,184 @@ export async function verifyAndActivateSubscriptionPaymentWorkflow(
 }
 
 // ============================================================================
-// 6. CANCELLATION, REACTIVATION & DOWNGRADE WORKFLOWS
+// 6. CANCELLATION, REACTIVATION & PLAN CHANGE (UPGRADE / DOWNGRADE) WORKFLOWS
 // ============================================================================
+
+export async function changeSubscriptionPlanWorkflow(
+  orgId: number,
+  userId: number,
+  params: {
+    planKey: PlanKey;
+    billingCycle?: BillingCycle;
+    organizationId?: number;
+    organization_id?: number;
+  }
+) {
+  if (!Number.isSafeInteger(orgId) || orgId <= 0) {
+    throw new AppSecurityError(400, 'INVALID_ORG_ID', 'Invalid organization ID.');
+  }
+  assertNoTenantOverride(orgId, params);
+
+  const [membership] = await db
+    .select()
+    .from(organizationMemberships)
+    .where(
+      and(
+        eq(organizationMemberships.organizationId, orgId),
+        eq(organizationMemberships.userId, userId),
+        eq(organizationMemberships.status, 'active')
+      )
+    )
+    .limit(1);
+
+  if (!membership || !['owner', 'admin'].includes(membership.role)) {
+    throw new AppSecurityError(
+      403,
+      'OWNER_ADMIN_REQUIRED',
+      'Access denied: Only organization Owner or Admin can change subscription plans.'
+    );
+  }
+
+  await ensureDefaultSaaSPlansSeeded();
+
+  const normalizedKey = sanitizeText(String(params.planKey || '').trim().toLowerCase(), 64) as PlanKey;
+  const [targetPlan] = await db
+    .select()
+    .from(saasPlans)
+    .where(and(eq(saasPlans.key, normalizedKey), eq(saasPlans.isActive, true)))
+    .limit(1);
+
+  if (!targetPlan) {
+    throw new AppSecurityError(404, 'NOT_FOUND', 'Target subscription plan not found or inactive.');
+  }
+
+  const [existingSub] = await db
+    .select()
+    .from(subscriptions)
+    .where(eq(subscriptions.organizationId, orgId))
+    .limit(1);
+
+  let currentPlan: typeof saasPlans.$inferSelect | undefined;
+  if (existingSub?.planId) {
+    [currentPlan] = await db
+      .select()
+      .from(saasPlans)
+      .where(eq(saasPlans.id, existingSub.planId))
+      .limit(1);
+  } else if (existingSub?.planName) {
+    [currentPlan] = await db
+      .select()
+      .from(saasPlans)
+      .where(eq(saasPlans.name, existingSub.planName))
+      .limit(1);
+  }
+
+  const targetMonthlyPrice = parseFloat(targetPlan.monthlyPrice || '0');
+  const currentMonthlyPrice =
+    existingSub?.status === 'active' && currentPlan
+      ? parseFloat(currentPlan.monthlyPrice || '0')
+      : 0;
+
+  // Never allow unpaid direct upgrade to a higher-priced tier without verified payment checkout
+  if (targetMonthlyPrice > 0 && targetMonthlyPrice > currentMonthlyPrice) {
+    throw new AppSecurityError(
+      400,
+      'CHECKOUT_REQUIRED',
+      `Upgrading to the ${targetPlan.name} plan requires completing payment checkout.`
+    );
+  }
+
+  const chosenCycle: BillingCycle =
+    params.billingCycle === 'monthly' || params.billingCycle === 'annual'
+      ? params.billingCycle
+      : (existingSub?.billingCycle as BillingCycle) || 'annual';
+
+  const authoritativePrice =
+    targetMonthlyPrice === 0
+      ? '0.00'
+      : chosenCycle === 'annual'
+      ? targetPlan.annualPrice
+      : targetPlan.monthlyPrice;
+
+  const now = new Date();
+  const renewsDate = new Date();
+  if (chosenCycle === 'annual') {
+    renewsDate.setFullYear(renewsDate.getFullYear() + 1);
+  } else {
+    renewsDate.setMonth(renewsDate.getMonth() + 1);
+  }
+
+  const [updatedSub] = await db
+    .insert(subscriptions)
+    .values({
+      organizationId: orgId,
+      planId: targetPlan.id,
+      planName: targetPlan.name,
+      billingCycle: chosenCycle,
+      status: 'active',
+      amount: authoritativePrice,
+      currency: targetPlan.currency,
+      renewsAt: renewsDate.toISOString(),
+      currentPeriodStart: now,
+      currentPeriodEnd: renewsDate,
+      cancelAtPeriodEnd: false,
+    })
+    .onConflictDoUpdate({
+      target: subscriptions.organizationId,
+      set: {
+        planId: targetPlan.id,
+        planName: targetPlan.name,
+        billingCycle: chosenCycle,
+        status: 'active',
+        amount: authoritativePrice,
+        currency: targetPlan.currency,
+        renewsAt: existingSub?.renewsAt || renewsDate.toISOString(),
+        cancelAtPeriodEnd: false,
+        canceledAt: null,
+        endedAt: null,
+        gracePeriodEnd: null,
+        updatedAt: now,
+      },
+    })
+    .returning();
+
+  await db
+    .update(organizations)
+    .set({ tier: targetPlan.name })
+    .where(eq(organizations.id, orgId));
+
+  await db.insert(saasSubscriptionAuditLogs).values({
+    organizationId: orgId,
+    actorUserId: userId,
+    actorEmail: membership.role,
+    action: 'downgraded',
+    detailsJson: JSON.stringify({
+      previousPlanName: existingSub?.planName || 'Free',
+      newPlanKey: targetPlan.key,
+      newPlanName: targetPlan.name,
+      billingCycle: chosenCycle,
+      amount: authoritativePrice,
+    }),
+  });
+
+  return updatedSub;
+}
 
 export async function cancelSubscriptionWorkflow(
   orgId: number,
   userId: number,
-  params: { atPeriodEnd?: boolean; reason?: string }
+  params: {
+    atPeriodEnd?: boolean;
+    reason?: string;
+    organizationId?: number;
+    organization_id?: number;
+  }
 ) {
+  if (!Number.isSafeInteger(orgId) || orgId <= 0) {
+    throw new AppSecurityError(400, 'INVALID_ORG_ID', 'Invalid organization ID.');
+  }
+  assertNoTenantOverride(orgId, params);
+
   const [membership] = await db
     .select()
     .from(organizationMemberships)
@@ -1201,6 +1900,8 @@ export async function cancelSubscriptionWorkflow(
       'Access denied: Only organization Owner or Admin can cancel subscriptions.'
     );
   }
+
+  await ensureDefaultSaaSPlansSeeded();
 
   const [sub] = await db
     .select()
@@ -1223,7 +1924,7 @@ export async function cancelSubscriptionWorkflow(
         canceledAt: new Date(),
         updatedAt: new Date(),
       })
-      .where(eq(subscriptions.id, sub.id))
+      .where(and(eq(subscriptions.id, sub.id), eq(subscriptions.organizationId, orgId)))
       .returning();
 
     await db.insert(saasSubscriptionAuditLogs).values({
@@ -1247,7 +1948,7 @@ export async function cancelSubscriptionWorkflow(
 
     return updated;
   } else {
-    // Immediate cancellation
+    // Immediate cancellation transitions to Free plan while preserving subscription row and history
     const [freePlan] = await db
       .select()
       .from(saasPlans)
@@ -1260,13 +1961,19 @@ export async function cancelSubscriptionWorkflow(
         status: 'cancelled',
         planId: freePlan ? freePlan.id : null,
         planName: freePlan ? freePlan.name : 'Free',
+        amount: '0.00',
         cancelAtPeriodEnd: false,
         canceledAt: new Date(),
         endedAt: new Date(),
         updatedAt: new Date(),
       })
-      .where(eq(subscriptions.id, sub.id))
+      .where(and(eq(subscriptions.id, sub.id), eq(subscriptions.organizationId, orgId)))
       .returning();
+
+    await db
+      .update(organizations)
+      .set({ tier: freePlan ? freePlan.name : 'Free' })
+      .where(eq(organizations.id, orgId));
 
     await db.insert(saasSubscriptionAuditLogs).values({
       organizationId: orgId,
@@ -1281,6 +1988,10 @@ export async function cancelSubscriptionWorkflow(
 }
 
 export async function reactivateSubscriptionWorkflow(orgId: number, userId: number) {
+  if (!Number.isSafeInteger(orgId) || orgId <= 0) {
+    throw new AppSecurityError(400, 'INVALID_ORG_ID', 'Invalid organization ID.');
+  }
+
   const [membership] = await db
     .select()
     .from(organizationMemberships)
@@ -1301,6 +2012,8 @@ export async function reactivateSubscriptionWorkflow(orgId: number, userId: numb
     );
   }
 
+  await ensureDefaultSaaSPlansSeeded();
+
   const [sub] = await db
     .select()
     .from(subscriptions)
@@ -1311,15 +2024,30 @@ export async function reactivateSubscriptionWorkflow(orgId: number, userId: numb
     throw new AppSecurityError(404, 'NOT_FOUND', 'No subscription found for this organization.');
   }
 
+  if (sub.planId) {
+    const [plan] = await db
+      .select()
+      .from(saasPlans)
+      .where(and(eq(saasPlans.id, sub.planId), eq(saasPlans.isActive, true)))
+      .limit(1);
+    if (!plan) {
+      throw new AppSecurityError(
+        400,
+        'PLAN_INACTIVE_OR_NOT_FOUND',
+        'Cannot reactivate subscription because its associated plan is no longer active.'
+      );
+    }
+  }
+
   const [updated] = await db
     .update(subscriptions)
     .set({
       cancelAtPeriodEnd: false,
       canceledAt: null,
-      status: 'active',
+      status: sub.status === 'trialing' ? 'trialing' : 'active',
       updatedAt: new Date(),
     })
-    .where(eq(subscriptions.id, sub.id))
+    .where(and(eq(subscriptions.id, sub.id), eq(subscriptions.organizationId, orgId)))
     .returning();
 
   await db.insert(saasSubscriptionAuditLogs).values({
@@ -1402,6 +2130,23 @@ export async function recordUsageMetricWorkflow(
   return aggregate;
 }
 
+const VERIFIED_FREE_PLAN_FALLBACK = {
+  name: 'Free',
+  maxUsers: 2,
+  aiRequestsQuota: 50,
+  aiTokensQuota: 25000,
+  whatsappMessagesQuota: 0,
+  automationExecutionsQuota: 50,
+  campaignsQuota: 2,
+  storageMbQuota: 500,
+  features: ['crm_basic', 'invoicing', 'tasks'] as const,
+};
+
+function toSafeQuota(value: unknown, fallback: number): number {
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 0 ? num : fallback;
+}
+
 /**
  * Server-Authoritative Feature Entitlement and Quota Check
  * Returns whether action is permitted or blocked by subscription plan.
@@ -1419,8 +2164,20 @@ export async function checkFeatureEntitlementAndQuota(
   currentUsage?: number;
   quota?: number;
 }> {
+  if (!Number.isSafeInteger(orgId) || orgId <= 0) {
+    return {
+      allowed: false,
+      code: 'PLAN_UPGRADE_REQUIRED',
+      feature: featureKey,
+      requiredPlan: 'Professional',
+      message: 'Invalid organization context for subscription entitlement check.',
+    };
+  }
+
+  await ensureDefaultSaaSPlansSeeded();
+
   // 1. Fetch organization subscription
-  const [sub] = await db
+  const [rawSub] = await db
     .select()
     .from(subscriptions)
     .where(eq(subscriptions.organizationId, orgId))
@@ -1428,10 +2185,20 @@ export async function checkFeatureEntitlementAndQuota(
 
   let plan: any = null;
 
-  if (sub) {
-    // 2. Check subscription status & grace period
-    if (sub.status === 'past_due') {
-      if (sub.gracePeriodEnd && new Date() > new Date(sub.gracePeriodEnd)) {
+  if (rawSub) {
+    // Check trial expiration and past-due grace period BEFORE reconciling
+    if (rawSub.status === 'trialing' && (!rawSub.trialEnd || new Date() > new Date(rawSub.trialEnd))) {
+      await reconcileSubscriptionLifecycleState(rawSub);
+      return {
+        allowed: false,
+        code: 'SUBSCRIPTION_EXPIRED',
+        message: 'Your 14-day free trial has expired. Please upgrade to a paid plan to restore access.',
+      };
+    }
+
+    if (rawSub.status === 'past_due') {
+      if (!rawSub.gracePeriodEnd || new Date() > new Date(rawSub.gracePeriodEnd)) {
+        await reconcileSubscriptionLifecycleState(rawSub);
         return {
           allowed: false,
           code: 'SUBSCRIPTION_EXPIRED',
@@ -1439,7 +2206,7 @@ export async function checkFeatureEntitlementAndQuota(
             'Your subscription payment is overdue and the 7-day grace period has expired. Please update your payment method to restore full access.',
         };
       }
-    } else if (sub.status === 'expired') {
+    } else if (rawSub.status === 'expired') {
       return {
         allowed: false,
         code: 'SUBSCRIPTION_EXPIRED',
@@ -1447,34 +2214,79 @@ export async function checkFeatureEntitlementAndQuota(
       };
     }
 
+    const sub = await reconcileSubscriptionLifecycleState(rawSub);
+
     if (sub.planId) {
-      [plan] = await db.select().from(saasPlans).where(eq(saasPlans.id, sub.planId)).limit(1);
+      [plan] = await db
+        .select()
+        .from(saasPlans)
+        .where(and(eq(saasPlans.id, sub.planId), eq(saasPlans.isActive, true)))
+        .limit(1);
     }
 
     if (!plan && sub.planName) {
-      [plan] = await db.select().from(saasPlans).where(eq(saasPlans.name, sub.planName)).limit(1);
+      [plan] = await db
+        .select()
+        .from(saasPlans)
+        .where(and(eq(saasPlans.name, sub.planName), eq(saasPlans.isActive, true)))
+        .limit(1);
     }
   }
 
-  // Fallback to Free plan for organizations without explicit subscription
+  // Fallback to active Free plan record in DB for organizations without an active matched plan
   if (!plan) {
-    [plan] = await db.select().from(saasPlans).where(eq(saasPlans.key, 'free')).limit(1);
+    [plan] = await db
+      .select()
+      .from(saasPlans)
+      .where(and(eq(saasPlans.key, 'free'), eq(saasPlans.isActive, true)))
+      .limit(1);
   }
 
-  if (!plan) {
-    // If plans table is completely empty, allow default
-    return { allowed: true };
+  // Fail-closed: never grant unrestricted access when plan rows are missing.
+  // Use explicit, verified Free-plan entitlements and conservative Free-plan quotas.
+  const effectivePlan = plan || {
+    name: VERIFIED_FREE_PLAN_FALLBACK.name,
+    maxUsers: VERIFIED_FREE_PLAN_FALLBACK.maxUsers,
+    aiRequestsQuota: VERIFIED_FREE_PLAN_FALLBACK.aiRequestsQuota,
+    aiTokensQuota: VERIFIED_FREE_PLAN_FALLBACK.aiTokensQuota,
+    whatsappMessagesQuota: VERIFIED_FREE_PLAN_FALLBACK.whatsappMessagesQuota,
+    automationExecutionsQuota: VERIFIED_FREE_PLAN_FALLBACK.automationExecutionsQuota,
+    campaignsQuota: VERIFIED_FREE_PLAN_FALLBACK.campaignsQuota,
+    storageMbQuota: VERIFIED_FREE_PLAN_FALLBACK.storageMbQuota,
+    featuresJson: JSON.stringify(VERIFIED_FREE_PLAN_FALLBACK.features),
+  };
+
+  // 4. Feature flag validation (fail-closed on empty or malformed feature lists)
+  let planFeatures: string[] = [];
+  try {
+    const parsed = JSON.parse(effectivePlan.featuresJson || '[]');
+    if (Array.isArray(parsed)) {
+      planFeatures = parsed.filter(
+        (item): item is string => typeof item === 'string' && item.trim().length > 0
+      );
+    }
+  } catch {
+    planFeatures = [];
   }
 
-  // 4. Feature flag validation
-  const planFeatures: string[] = JSON.parse(plan.featuresJson || '[]');
-  if (featureKey && featureKey !== 'basic' && !planFeatures.includes(featureKey)) {
+  const normalizedFeatureKey = typeof featureKey === 'string' ? featureKey.trim() : '';
+  if (!normalizedFeatureKey || planFeatures.length === 0) {
     return {
       allowed: false,
       code: 'PLAN_UPGRADE_REQUIRED',
-      feature: featureKey,
+      feature: normalizedFeatureKey || featureKey,
       requiredPlan: 'Professional',
-      message: `Feature '${featureKey}' is not included in the ${plan.name} plan. Please upgrade your subscription to access this feature.`,
+      message: `Feature '${normalizedFeatureKey || featureKey}' is not included in the ${effectivePlan.name} plan. Please upgrade your subscription to access this feature.`,
+    };
+  }
+
+  if (normalizedFeatureKey !== 'basic' && !planFeatures.includes(normalizedFeatureKey)) {
+    return {
+      allowed: false,
+      code: 'PLAN_UPGRADE_REQUIRED',
+      feature: normalizedFeatureKey,
+      requiredPlan: 'Professional',
+      message: `Feature '${normalizedFeatureKey}' is not included in the ${effectivePlan.name} plan. Please upgrade your subscription to access this feature.`,
     };
   }
 
@@ -1494,46 +2306,62 @@ export async function checkFeatureEntitlementAndQuota(
 
     if (requiredQuotaMetric === 'ai_requests') {
       const current = agg?.aiRequests || 0;
-      if (current >= plan.aiRequestsQuota) {
+      const quota = toSafeQuota(
+        effectivePlan.aiRequestsQuota,
+        VERIFIED_FREE_PLAN_FALLBACK.aiRequestsQuota
+      );
+      if (current >= quota) {
         return {
           allowed: false,
           code: 'QUOTA_EXCEEDED',
-          message: `Monthly AI request limit of ${plan.aiRequestsQuota} reached for the ${plan.name} plan. Upgrade your plan for higher AI quota.`,
+          message: `Monthly AI request limit of ${quota} reached for the ${effectivePlan.name} plan. Upgrade your plan for higher AI quota.`,
           currentUsage: current,
-          quota: plan.aiRequestsQuota,
+          quota,
         };
       }
     } else if (requiredQuotaMetric === 'whatsapp_messages') {
       const current = agg?.whatsappMessages || 0;
-      if (current >= plan.whatsappMessagesQuota) {
+      const quota = toSafeQuota(
+        effectivePlan.whatsappMessagesQuota,
+        VERIFIED_FREE_PLAN_FALLBACK.whatsappMessagesQuota
+      );
+      if (current >= quota) {
         return {
           allowed: false,
           code: 'QUOTA_EXCEEDED',
-          message: `Monthly WhatsApp message limit of ${plan.whatsappMessagesQuota} reached. Upgrade your plan to send more WhatsApp messages.`,
+          message: `Monthly WhatsApp message limit of ${quota} reached. Upgrade your plan to send more WhatsApp messages.`,
           currentUsage: current,
-          quota: plan.whatsappMessagesQuota,
+          quota,
         };
       }
     } else if (requiredQuotaMetric === 'automation_executions') {
       const current = agg?.automationExecutions || 0;
-      if (current >= plan.automationExecutionsQuota) {
+      const quota = toSafeQuota(
+        effectivePlan.automationExecutionsQuota,
+        VERIFIED_FREE_PLAN_FALLBACK.automationExecutionsQuota
+      );
+      if (current >= quota) {
         return {
           allowed: false,
           code: 'QUOTA_EXCEEDED',
-          message: `Monthly automation execution limit of ${plan.automationExecutionsQuota} runs reached for the ${plan.name} plan.`,
+          message: `Monthly automation execution limit of ${quota} runs reached for the ${effectivePlan.name} plan.`,
           currentUsage: current,
-          quota: plan.automationExecutionsQuota,
+          quota,
         };
       }
     } else if (requiredQuotaMetric === 'marketing_campaigns') {
       const current = agg?.campaignsCount || 0;
-      if (current >= plan.campaignsQuota) {
+      const quota = toSafeQuota(
+        effectivePlan.campaignsQuota,
+        VERIFIED_FREE_PLAN_FALLBACK.campaignsQuota
+      );
+      if (current >= quota) {
         return {
           allowed: false,
           code: 'QUOTA_EXCEEDED',
-          message: `Marketing campaign quota of ${plan.campaignsQuota} reached for this period.`,
+          message: `Marketing campaign quota of ${quota} reached for this period.`,
           currentUsage: current,
-          quota: plan.campaignsQuota,
+          quota,
         };
       }
     } else if (requiredQuotaMetric === 'team_members') {
@@ -1546,13 +2374,14 @@ export async function checkFeatureEntitlementAndQuota(
             eq(organizationMemberships.status, 'active')
           )
         );
-      if (count >= plan.maxUsers) {
+      const quota = toSafeQuota(effectivePlan.maxUsers, VERIFIED_FREE_PLAN_FALLBACK.maxUsers);
+      if (count >= quota) {
         return {
           allowed: false,
           code: 'QUOTA_EXCEEDED',
-          message: `Your organization has reached the maximum seat capacity of ${plan.maxUsers} users on the ${plan.name} plan.`,
+          message: `Your organization has reached the maximum seat capacity of ${quota} users on the ${effectivePlan.name} plan.`,
           currentUsage: count,
-          quota: plan.maxUsers,
+          quota,
         };
       }
     }
@@ -1623,98 +2452,225 @@ export async function handlePaymentWebhookWorkflow(params: {
     };
   }
 
-  // 4. Record event as processed in database
-  await db.insert(saasWebhookEvents).values({
-    provider: params.provider,
-    eventId,
-    eventType,
-    payloadJson: params.rawBody,
-    signature: params.signature,
-    status: 'processed',
-  });
+  // 4. Validate payment entity integrity before mutating state
+  const paymentEntity = payload.payload?.payment?.entity || payload.data?.object;
+  const orderId = paymentEntity?.order_id || paymentEntity?.id;
+  let matchedTx: typeof saasPaymentTransactions.$inferSelect | undefined;
 
-  // 5. Handle event dispatch
+  if (orderId) {
+    [matchedTx] = await db
+      .select()
+      .from(saasPaymentTransactions)
+      .where(eq(saasPaymentTransactions.providerOrderId, orderId))
+      .limit(1);
+
+    if (matchedTx) {
+      // Prevent organization ownership tampering in webhook notes
+      const noteOrgId = paymentEntity?.notes?.organizationId;
+      if (noteOrgId !== undefined && Number(noteOrgId) !== matchedTx.organizationId) {
+        throw new AppSecurityError(
+          400,
+          'WEBHOOK_TENANT_MISMATCH',
+          'Webhook organizationId note does not match the transaction owner.'
+        );
+      }
+
+      // Prevent payment amount tampering in webhook payload (amount in paise)
+      if (paymentEntity?.amount !== undefined) {
+        const expectedPaise = Math.round(parseFloat(matchedTx.amount) * 100);
+        if (Number(paymentEntity.amount) !== expectedPaise) {
+          throw new AppSecurityError(
+            400,
+            'WEBHOOK_AMOUNT_MISMATCH',
+            'Webhook payment amount does not match the pending transaction amount.'
+          );
+        }
+      }
+    }
+  }
+
+  // 5. Record event as processed in database atomically
+  const [insertedEvent] = await db
+    .insert(saasWebhookEvents)
+    .values({
+      provider: params.provider,
+      eventId,
+      eventType,
+      payloadJson: params.rawBody,
+      signature: params.signature,
+      status: 'processed',
+    })
+    .onConflictDoNothing({
+      target: [saasWebhookEvents.provider, saasWebhookEvents.eventId],
+    })
+    .returning();
+
+  if (!insertedEvent) {
+    return {
+      status: 'already_processed',
+      eventId,
+      idempotent: true,
+    };
+  }
+
+  // 6. Handle event dispatch
   if (
     eventType === 'payment.captured' ||
     eventType === 'order.paid' ||
     eventType === 'payment_intent.succeeded'
   ) {
-    const paymentEntity = payload.payload?.payment?.entity || payload.data?.object;
-    const orderId = paymentEntity?.order_id || paymentEntity?.id;
+    if (matchedTx && matchedTx.status !== 'captured') {
+      await ensureDefaultSaaSPlansSeeded();
 
-    if (orderId) {
-      const [tx] = await db
+      let meta: Record<string, any> = {};
+      try {
+        meta = JSON.parse(matchedTx.metadataJson || '{}');
+      } catch {
+        meta = {};
+      }
+      const planKey = sanitizeText(String(meta.planKey || 'starter').toLowerCase(), 64);
+      const billingCycle: BillingCycle = meta.billingCycle === 'annual' ? 'annual' : 'monthly';
+
+      const [plan] = await db
         .select()
-        .from(saasPaymentTransactions)
-        .where(eq(saasPaymentTransactions.providerOrderId, orderId))
+        .from(saasPlans)
+        .where(and(eq(saasPlans.key, planKey), eq(saasPlans.isActive, true)))
         .limit(1);
 
-      if (tx && tx.status !== 'captured') {
+      const now = new Date();
+      const periodEnd = new Date();
+      if (billingCycle === 'annual') {
+        periodEnd.setFullYear(periodEnd.getFullYear() + 1);
+      } else {
+        periodEnd.setMonth(periodEnd.getMonth() + 1);
+      }
+
+      const [activeSub] = await db
+        .insert(subscriptions)
+        .values({
+          organizationId: matchedTx.organizationId,
+          planId: plan ? plan.id : null,
+          planName: plan ? plan.name : meta.planName || 'Starter',
+          billingCycle,
+          status: 'active',
+          amount: matchedTx.amount,
+          currency: matchedTx.currency,
+          renewsAt: periodEnd.toISOString(),
+          currentPeriodStart: now,
+          currentPeriodEnd: periodEnd,
+          cancelAtPeriodEnd: false,
+          paymentProvider: matchedTx.provider,
+        })
+        .onConflictDoUpdate({
+          target: subscriptions.organizationId,
+          set: {
+            planId: plan ? plan.id : undefined,
+            planName: plan ? plan.name : undefined,
+            billingCycle,
+            status: 'active',
+            amount: matchedTx.amount,
+            currency: matchedTx.currency,
+            renewsAt: periodEnd.toISOString(),
+            currentPeriodStart: now,
+            currentPeriodEnd: periodEnd,
+            cancelAtPeriodEnd: false,
+            canceledAt: null,
+            pausedAt: null,
+            endedAt: null,
+            gracePeriodEnd: null,
+            paymentProvider: matchedTx.provider,
+            updatedAt: now,
+          },
+        })
+        .returning();
+
+      await db
+        .update(saasPaymentTransactions)
+        .set({
+          status: 'captured',
+          subscriptionId: activeSub.id,
+          providerPaymentId: paymentEntity?.id || matchedTx.providerPaymentId,
+        })
+        .where(
+          and(
+            eq(saasPaymentTransactions.id, matchedTx.id),
+            eq(saasPaymentTransactions.organizationId, matchedTx.organizationId)
+          )
+        );
+
+      if (matchedTx.invoiceId) {
         await db
-          .update(saasPaymentTransactions)
+          .update(saasBillingInvoices)
           .set({
-            status: 'captured',
-            providerPaymentId: paymentEntity.id,
+            subscriptionId: activeSub.id,
+            status: 'paid',
+            paidAt: now,
           })
-          .where(eq(saasPaymentTransactions.id, tx.id));
+          .where(
+            and(
+              eq(saasBillingInvoices.id, matchedTx.invoiceId),
+              eq(saasBillingInvoices.organizationId, matchedTx.organizationId)
+            )
+          );
+      }
 
-        if (tx.invoiceId) {
-          await db
-            .update(saasBillingInvoices)
-            .set({ status: 'paid', paidAt: new Date() })
-            .where(eq(saasBillingInvoices.id, tx.invoiceId));
-        }
-
-        if (tx.subscriptionId) {
-          await db
-            .update(subscriptions)
-            .set({ status: 'active', updatedAt: new Date() })
-            .where(eq(subscriptions.id, tx.subscriptionId));
-        }
+      if (plan) {
+        await db
+          .update(organizations)
+          .set({ tier: plan.name })
+          .where(eq(organizations.id, matchedTx.organizationId));
       }
     }
   } else if (
     eventType === 'payment.failed' ||
     eventType === 'payment_intent.payment_failed'
   ) {
-    const paymentEntity = payload.payload?.payment?.entity || payload.data?.object;
-    const orderId = paymentEntity?.order_id || paymentEntity?.id;
+    if (matchedTx) {
+      await db
+        .update(saasPaymentTransactions)
+        .set({
+          status: 'failed',
+          errorCode: paymentEntity?.error_code || 'PAYMENT_FAILED',
+          errorDescription: paymentEntity?.error_description || 'Payment execution failed.',
+        })
+        .where(
+          and(
+            eq(saasPaymentTransactions.id, matchedTx.id),
+            eq(saasPaymentTransactions.organizationId, matchedTx.organizationId)
+          )
+        );
 
-    if (orderId) {
-      const [tx] = await db
-        .select()
-        .from(saasPaymentTransactions)
-        .where(eq(saasPaymentTransactions.providerOrderId, orderId))
+      // Enter 7-day grace period
+      const gracePeriodEnd = new Date();
+      gracePeriodEnd.setDate(gracePeriodEnd.getDate() + 7);
+
+      await db
+        .update(subscriptions)
+        .set({
+          status: 'past_due',
+          gracePeriodEnd,
+          updatedAt: new Date(),
+        })
+        .where(eq(subscriptions.organizationId, matchedTx.organizationId));
+
+      const [ownerMembership] = await db
+        .select({ userId: organizationMemberships.userId })
+        .from(organizationMemberships)
+        .where(
+          and(
+            eq(organizationMemberships.organizationId, matchedTx.organizationId),
+            eq(organizationMemberships.role, 'owner'),
+            eq(organizationMemberships.status, 'active')
+          )
+        )
         .limit(1);
 
-      if (tx) {
-        await db
-          .update(saasPaymentTransactions)
-          .set({
-            status: 'failed',
-            errorCode: paymentEntity.error_code || 'PAYMENT_FAILED',
-            errorDescription: paymentEntity.error_description || 'Payment execution failed.',
-          })
-          .where(eq(saasPaymentTransactions.id, tx.id));
-
-        // Enter grace period
-        const gracePeriodEnd = new Date();
-        gracePeriodEnd.setDate(gracePeriodEnd.getDate() + 7);
-
-        await db
-          .update(subscriptions)
-          .set({
-            status: 'past_due',
-            gracePeriodEnd,
-            updatedAt: new Date(),
-          })
-          .where(eq(subscriptions.organizationId, tx.organizationId));
-
+      if (ownerMembership) {
         await sendSystemNotificationWorkflow(
-          tx.organizationId,
-          0,
+          matchedTx.organizationId,
+          ownerMembership.userId,
           'Payment Failed: Subscription Past Due',
-          `Your recent renewal payment of ${tx.currency} ${tx.amount} failed. Your account has entered a 7-day grace period ending on ${gracePeriodEnd.toLocaleDateString()}. Please update your payment method to avoid disruption.`,
+          `Your recent renewal payment of ${matchedTx.currency} ${matchedTx.amount} failed. Your account has entered a 7-day grace period ending on ${gracePeriodEnd.toLocaleDateString()}. Please update your payment method to avoid disruption.`,
           'warning'
         );
       }

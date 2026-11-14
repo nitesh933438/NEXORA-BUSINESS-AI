@@ -7,14 +7,17 @@
     "dev": "tsx server.ts",
     "build": "vite build",
     "start": "tsx server.ts",
-    "test": "cross-env NODE_ENV=test tsx --test tests/security.test.ts tests/phase7-automation.test.ts tests/phase8-billing.test.ts tests/phase9-superadmin.test.ts tests/e2e-complete-audit.test.ts",
+    "test": "cross-env NODE_ENV=test tsx --test tests/security.test.ts tests/phase7-automation.test.ts tests/phase8-billing.test.ts tests/phase9-superadmin.test.ts tests/storage.test.ts tests/theme.test.ts tests/appShell.test.ts tests/e2e-complete-audit.test.ts",
     "preview": "vite preview",
     "check": "tsc --noEmit",
+    "lint": "tsc --noEmit",
     "db:generate": "drizzle-kit generate --config=src/db/drizzle.config.ts",
     "db:migrate": "drizzle-kit migrate --config=src/db/drizzle.config.ts",
     "db:push:test": "drizzle-kit push --config=src/db/drizzle.config.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1169.0",
+    "@aws-sdk/s3-request-presigner": "^3.1169.0",
     "@electric-sql/pglite": "^0.5.16",
     "@google/genai": "^3.2.0",
     "@tailwindcss/vite": "^4.3.3",

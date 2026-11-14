@@ -716,7 +716,7 @@ export async function getSystemHealthWorkflow(): Promise<SystemHealthStatus> {
     const [pj] = await db
       .select({ count: sql<number>`count(*)::int` })
       .from(automationJobs)
-      .where(eq(automationJobs.status, 'pending'));
+      .where(eq(automationJobs.status, 'queued'));
     pendingJobs = pj?.count || 0;
 
     const [dlq] = await db

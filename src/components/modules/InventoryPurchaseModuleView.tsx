@@ -748,7 +748,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
 
       {/* KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-        <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
+        <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
           <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
             Active SKUs / Available Units
           </div>
@@ -760,7 +760,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
           </div>
         </div>
 
-        <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
+        <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
           <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
             Inventory Cost Valuation
           </div>
@@ -772,7 +772,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
           </div>
         </div>
 
-        <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
+        <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
           <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
             Stock Health Alerts
           </div>
@@ -784,7 +784,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
           </div>
         </div>
 
-        <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
+        <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
           <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
             Suppliers & Payables
           </div>
@@ -798,7 +798,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
           </div>
         </div>
 
-        <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
+        <div className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
           <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
             Purchase Orders & GRNs
           </div>
@@ -833,7 +833,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
               className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
                 active
                   ? 'bg-violet-600 text-white'
-                  : 'bg-white dark:bg-[#111827] text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-violet-500/40'
+                  : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:border-violet-500/40'
               }`}
             >
               <Icon className="w-3.5 h-3.5" />
@@ -881,7 +881,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
                     setPage(1);
                   }}
                   placeholder="Search SKU, barcode, product name..."
-                  className="w-full pl-9 pr-3 py-2 text-xs rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white focus:outline-none focus:border-violet-500"
+                  className="w-full pl-9 pr-3 py-2 text-xs rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-white focus:outline-none focus:border-violet-500"
                 />
               </div>
 
@@ -891,7 +891,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
                   setCategoryFilter(e.target.value);
                   setPage(1);
                 }}
-                className="px-3 py-2 text-xs rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200"
+                className="px-3 py-2 text-xs rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200"
               >
                 <option value="all">All Categories</option>
                 {categories.map((c) => (
@@ -907,7 +907,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
                   setStockFilter(e.target.value as any);
                   setPage(1);
                 }}
-                className="px-3 py-2 text-xs rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200"
+                className="px-3 py-2 text-xs rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200"
               >
                 <option value="active">Active Catalog</option>
                 <option value="low_stock">Low Stock Alerts</option>
@@ -919,7 +919,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 onClick={handleExportProductsCsv}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:border-violet-500/40 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:border-violet-500/40 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Export CSV</span>
@@ -928,7 +928,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
                 <>
                   <button
                     onClick={() => setCsvModalOpen(true)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:border-violet-500/40 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:border-violet-500/40 cursor-pointer"
                   >
                     <Upload className="w-3.5 h-3.5" />
                     <span>Import CSV</span>
@@ -945,7 +945,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
             </div>
           </div>
 
-          <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
+          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
@@ -1101,7 +1101,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
           {canEdit && (
             <form
               onSubmit={handleStockAdjustment}
-              className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-4 h-fit"
+              className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4 h-fit"
             >
               <div>
                 <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
@@ -1232,7 +1232,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
               <select
                 value={txTypeFilter}
                 onChange={(e) => setTxTypeFilter(e.target.value)}
-                className="px-3 py-1.5 text-xs rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800"
+                className="px-3 py-1.5 text-xs rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
               >
                 <option value="all">All Movement Types</option>
                 <option value="in">Stock-In</option>
@@ -1242,7 +1242,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
               </select>
             </div>
 
-            <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
@@ -1326,7 +1326,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
             {canCreate && (
               <form
                 onSubmit={handleCreateWarehouse}
-                className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3"
+                className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3"
               >
                 <h3 className="font-display text-sm font-bold text-slate-900 dark:text-white">
                   Add Warehouse Location
@@ -1385,7 +1385,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
             {canEdit && warehouses.length >= 2 && (
               <form
                 onSubmit={handleWarehouseTransfer}
-                className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3"
+                className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3"
               >
                 <div className="flex items-center gap-2">
                   <ArrowLeftRight className="w-4 h-4 text-violet-500" />
@@ -1474,7 +1474,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
                 return (
                   <div
                     key={w.id}
-                    className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-2"
+                    className="p-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2"
                   >
                     <div className="flex items-center justify-between">
                       <span className="font-mono text-xs font-bold text-violet-600 dark:text-violet-400">
@@ -1501,7 +1501,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
               })}
             </div>
 
-            <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 font-display text-xs font-bold uppercase tracking-wider text-slate-500">
                 Per-Warehouse Stock Matrix (warehouse_stock)
               </div>
@@ -1592,7 +1592,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
             )}
           </div>
 
-          <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
+          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-semibold uppercase text-slate-500 bg-slate-50/60 dark:bg-slate-900/50">
@@ -1653,7 +1653,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
           </div>
 
           {supplierProfile && (
-            <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-violet-500/40 space-y-4">
+            <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-violet-500/40 space-y-4">
               <div className="flex items-center justify-between">
                 <div>
                   <h4 className="font-display text-base font-bold text-slate-900 dark:text-white">
@@ -1742,7 +1742,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
           {poBuilderOpen && (
             <form
               onSubmit={handleCreatePurchaseOrder}
-              className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-violet-500/40 space-y-4"
+              className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-violet-500/40 space-y-4"
             >
               <div className="flex items-center justify-between">
                 <h4 className="font-display text-sm font-bold text-slate-900 dark:text-white">
@@ -1940,7 +1940,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
             </form>
           )}
 
-          <div className="rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 overflow-hidden">
+          <div className="rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-semibold uppercase text-slate-500 bg-slate-50/60 dark:bg-slate-900/50">
@@ -2033,7 +2033,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
             <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
               <form
                 onSubmit={handleReceiveGrn}
-                className="max-w-xl w-full rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6 space-y-4"
+                className="max-w-xl w-full rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4"
               >
                 <div className="flex items-center justify-between">
                   <h4 className="font-display text-base font-bold text-slate-900 dark:text-white">
@@ -2138,7 +2138,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
             <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
               <form
                 onSubmit={handleCreatePurchaseReturn}
-                className="max-w-xl w-full rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6 space-y-4"
+                className="max-w-xl w-full rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4"
               >
                 <div className="flex items-center justify-between">
                   <h4 className="font-display text-base font-bold text-slate-900 dark:text-white">
@@ -2225,7 +2225,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <form
             onSubmit={handleSaveProduct}
-            className="max-w-lg w-full rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+            className="max-w-lg w-full rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 max-h-[90vh] overflow-y-auto"
           >
             <div className="flex items-center justify-between">
               <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
@@ -2375,7 +2375,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <form
             onSubmit={handleImportProductsCsv}
-            className="max-w-lg w-full rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6 space-y-4"
+            className="max-w-lg w-full rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
@@ -2416,7 +2416,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <form
             onSubmit={handleSaveSupplier}
-            className="max-w-lg w-full rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6 space-y-3"
+            className="max-w-lg w-full rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-3"
           >
             <div className="flex items-center justify-between">
               <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">
@@ -2492,7 +2492,7 @@ export const InventoryPurchaseModuleView: React.FC = () => {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <form
             onSubmit={handleRecordSupplierPayment}
-            className="max-w-md w-full rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6 space-y-3"
+            className="max-w-md w-full rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-3"
           >
             <div className="flex items-center justify-between">
               <h3 className="font-display text-base font-bold text-slate-900 dark:text-white">

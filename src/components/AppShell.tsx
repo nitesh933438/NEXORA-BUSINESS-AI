@@ -567,7 +567,7 @@ export const AppShell: React.FC = () => {
                     type="button"
                     onClick={() => setTheme('light')}
                     aria-pressed={theme === 'light'}
-                    className={`min-h-[38px] px-2 py-1.5 rounded-md inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    className={`min-h-[44px] px-2 py-1.5 rounded-md inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer ${
                       theme === 'light'
                         ? 'bg-white dark:bg-slate-900 text-amber-600 dark:text-amber-400 shadow-xs'
                         : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -580,7 +580,7 @@ export const AppShell: React.FC = () => {
                     type="button"
                     onClick={() => setTheme('dark')}
                     aria-pressed={theme === 'dark'}
-                    className={`min-h-[38px] px-2 py-1.5 rounded-md inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    className={`min-h-[44px] px-2 py-1.5 rounded-md inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer ${
                       theme === 'dark'
                         ? 'bg-white dark:bg-slate-900 text-violet-600 dark:text-violet-400 shadow-xs'
                         : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -593,7 +593,7 @@ export const AppShell: React.FC = () => {
                     type="button"
                     onClick={() => setTheme('system')}
                     aria-pressed={theme === 'system'}
-                    className={`min-h-[38px] px-2 py-1.5 rounded-md inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                    className={`min-h-[44px] px-2 py-1.5 rounded-md inline-flex items-center justify-center gap-1.5 text-xs font-medium transition-colors cursor-pointer ${
                       theme === 'system'
                         ? 'bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 shadow-xs'
                         : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
@@ -685,7 +685,7 @@ export const AppShell: React.FC = () => {
             <button
               type="button"
               onClick={() => setCommandOpen(true)}
-              className="min-w-[40px] min-h-[40px] sm:min-h-[38px] inline-flex items-center justify-center gap-2 px-2.5 sm:px-3 py-1.5 text-xs text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 hover:border-violet-500/40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="min-w-[44px] min-h-[44px] sm:min-w-[38px] sm:min-h-[38px] inline-flex items-center justify-center gap-2 px-2.5 sm:px-3 py-1.5 text-xs text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 hover:border-violet-500/40 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               aria-label="Open command palette"
               title="Search modules and actions (⌘K)"
             >
@@ -759,7 +759,7 @@ export const AppShell: React.FC = () => {
                   : 'Notifications'
               }
               title="Notification Center"
-              className={`relative min-w-[40px] min-h-[40px] sm:min-w-[38px] sm:min-h-[38px] inline-flex items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+              className={`relative min-w-[44px] min-h-[44px] sm:min-w-[38px] sm:min-h-[38px] inline-flex items-center justify-center rounded-lg border transition-colors cursor-pointer ${
                 activeModule === 'notifications'
                   ? 'bg-violet-600/10 border-violet-500/40 text-violet-600 dark:text-violet-400'
                   : 'bg-slate-100 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
@@ -779,7 +779,7 @@ export const AppShell: React.FC = () => {
               onClick={() => handleSelectModule('profile-settings')}
               aria-label="Profile and Workspace Settings"
               title="Profile & Settings"
-              className={`hidden xs:inline-flex sm:inline-flex min-w-[40px] min-h-[40px] sm:min-w-[38px] sm:min-h-[38px] items-center justify-center rounded-lg border transition-colors cursor-pointer ${
+              className={`hidden xs:inline-flex sm:inline-flex min-w-[44px] min-h-[44px] sm:min-w-[38px] sm:min-h-[38px] items-center justify-center rounded-lg border transition-colors cursor-pointer ${
                 activeModule === 'profile-settings'
                   ? 'bg-violet-600/10 border-violet-500/40 text-violet-600 dark:text-violet-400'
                   : 'bg-slate-100 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
@@ -793,7 +793,7 @@ export const AppShell: React.FC = () => {
               type="button"
               onClick={() => setQuickRecordType('customer')}
               aria-label="Create new workspace record"
-              className="min-h-[40px] sm:min-h-[38px] px-2.5 sm:px-3.5 py-1.5 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-500 rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="min-w-[44px] min-h-[44px] sm:min-h-[38px] px-2.5 sm:px-3.5 py-1.5 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-500 rounded-lg transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5 shrink-0" />
               <span className="hidden sm:inline">New Record</span>

@@ -1,23 +1,102 @@
-import React, { useState, useEffect } from 'react';
-import { 
-  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, 
-  AreaChart, Area, PieChart, Pie, Cell 
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
 } from 'recharts';
-import { 
-  TrendingUp, TrendingDown, DollarSign, Target, ShoppingBag, 
-  AlertTriangle, Filter, Download, Calendar 
+import {
+  AlertTriangle,
+  DollarSign,
+  Download,
+  FolderKanban,
+  Package,
+  RefreshCw,
+  ShoppingBag,
+  Target,
+  TrendingDown,
+  TrendingUp,
+  Users,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext.tsx';
 import { auth } from '../lib/firebase.ts';
+import {
+  buildCustomerGrowthSeries,
+  buildFinancialTrendSeries,
+  buildInventoryMovementSummary,
+  buildLeadStageDistribution,
+  buildProjectStatusDistribution,
+  computeDashboardKpiMetrics,
+  DashboardDateRange,
+  filterRecordsByDateWindow,
+  PeriodComparison,
+  resolveDateWindow,
+} from '../lib/dashboardAnalytics.ts';
+import {
+  Button,
+  Card,
+  CardHeader,
+  EmptyState,
+  ErrorState,
+  KpiCard,
+  SkeletonLoader,
+  StatusBadge,
+} from './ui/index.ts';
 
-const COLORS = ['#6366f1', '#8b5cf6', '#ec4899', '#f43f5e', '#f59e0b'];
+const COLORS = ['#7c3aed', '#10b981', '#f43f5e', '#f59e0b', '#0ea5e9'];
+
+const DATE_RANGE_OPTIONS: { value: DashboardDateRange; label: string }[] = [
+  { value: '7d', label: '7d' },
+  { value: '30d', label: '30d' },
+  { value: '90d', label: '90d' },
+  { value: 'all', label: 'All' },
+];
+
+function renderComparisonBadge(comp: PeriodComparison): React.ReactNode {
+  if (!comp.hasBaseline || comp.deltaPercent === null) {
+    return (
+      <span className="text-[11px] text-slate-400 dark:text-slate-500">
+        {comp.label}
+      </span>
+    );
+  }
+  if (comp.direction === 'up') {
+    return (
+      <span className="inline-flex items-center gap-0.5 text-[11px] font-mono tabular-nums font-semibold text-emerald-600 dark:text-emerald-400">
+        <TrendingUp className="w-3 h-3" />
+        <span>{comp.label}</span>
+      </span>
+    );
+  }
+  if (comp.direction === 'down') {
+    return (
+      <span className="inline-flex items-center gap-0.5 text-[11px] font-mono tabular-nums font-semibold text-amber-600 dark:text-amber-400">
+        <TrendingDown className="w-3 h-3" />
+        <span>{comp.label}</span>
+      </span>
+    );
+  }
+  return (
+    <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+      {comp.label}
+    </span>
+  );
+}
 
 export const AnalyticsDashboardView: React.FC = () => {
-  const { activeOrg, formatCurrency, resolvedTheme } = useWorkspace();
+  const { activeOrg, bundle, formatCurrency, resolvedTheme, setActiveModule } = useWorkspace();
   const [loading, setLoading] = useState(true);
-  const [data, setData] = useState<any>(null);
+  const [summaryData, setSummaryData] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
-  const [dateRange, setDateRange] = useState('30d');
+  const [dateRange, setDateRange] = useState<DashboardDateRange>('all');
 
   const isDark = resolvedTheme === 'dark';
   const chartGridStroke = isDark ? '#334155' : '#e2e8f0';
@@ -42,202 +121,653 @@ export const AnalyticsDashboardView: React.FC = () => {
     color: isDark ? '#a78bfa' : '#6d28d9',
   };
 
-  useEffect(() => {
-    const fetchData = async () => {
-      if (!activeOrg) return;
-      setLoading(true);
-      try {
-        const token = await auth.currentUser?.getIdToken();
-        const res = await fetch(`/api/organizations/${activeOrg.id}/analytics/summary`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        const result = await res.json();
-        if (!res.ok) throw new Error(result.error || 'Failed to load analytics');
-        setData(result);
-      } catch (err: any) {
-        setError(err.message);
-      } finally {
-        setLoading(false);
-      }
-    };
-    fetchData();
+  const fetchSummary = useCallback(async () => {
+    if (!activeOrg) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      const res = await fetch(`/api/organizations/${activeOrg.id}/analytics/summary`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error || 'Failed to load analytics');
+      setSummaryData(result);
+    } catch (err: any) {
+      setError(err.message || 'Unable to load analytics summary');
+    } finally {
+      setLoading(false);
+    }
   }, [activeOrg]);
 
-  if (loading) {
+  useEffect(() => {
+    fetchSummary();
+  }, [fetchSummary]);
+
+  const activeWindow = useMemo(() => resolveDateWindow(dateRange), [dateRange]);
+
+  const kpis = useMemo(
+    () => computeDashboardKpiMetrics(bundle, dateRange),
+    [bundle, dateRange]
+  );
+
+  const financialTrendSeries = useMemo(
+    () => buildFinancialTrendSeries(bundle, dateRange),
+    [bundle, dateRange]
+  );
+
+  const filteredLeads = useMemo(
+    () => filterRecordsByDateWindow(bundle?.leads, activeWindow, ['createdAt']),
+    [bundle?.leads, activeWindow]
+  );
+
+  const leadStageSeries = useMemo(
+    () => buildLeadStageDistribution(filteredLeads),
+    [filteredLeads]
+  );
+
+  const filteredCustomers = useMemo(
+    () => filterRecordsByDateWindow(bundle?.customers, activeWindow, ['createdAt']),
+    [bundle?.customers, activeWindow]
+  );
+
+  const customerGrowthSeries = useMemo(
+    () => buildCustomerGrowthSeries(filteredCustomers, dateRange),
+    [filteredCustomers, dateRange]
+  );
+
+  const filteredInventoryTxs = useMemo(
+    () => filterRecordsByDateWindow(bundle?.inventoryTransactions, activeWindow, ['createdAt']),
+    [bundle?.inventoryTransactions, activeWindow]
+  );
+
+  const inventoryMovementSeries = useMemo(
+    () => buildInventoryMovementSummary(filteredInventoryTxs),
+    [filteredInventoryTxs]
+  );
+
+  const projectStatusSeries = useMemo(
+    () => buildProjectStatusDistribution(bundle?.projects),
+    [bundle?.projects]
+  );
+
+  // Income vs Expenses distribution using real API summary or date-filtered bundle
+  const incomeTotal = useMemo(() => {
+    const incomesInWindow = filterRecordsByDateWindow(bundle?.incomes, activeWindow, [
+      'incomeDate',
+      'createdAt',
+    ]);
+    const manualIncome = incomesInWindow.reduce(
+      (sum, inc) => sum + (Number(inc.amount) || 0),
+      0
+    );
+    return kpis.totalRevenue + manualIncome;
+  }, [bundle?.incomes, activeWindow, kpis.totalRevenue]);
+
+  const profitLossData = useMemo(() => {
+    const inc =
+      dateRange === 'all' && summaryData?.profitLoss?.income !== undefined
+        ? Math.max(Number(summaryData.profitLoss.income) || 0, incomeTotal)
+        : incomeTotal;
+    const exp =
+      dateRange === 'all' && summaryData?.profitLoss?.expenses !== undefined
+        ? Math.max(Number(summaryData.profitLoss.expenses) || 0, kpis.totalExpenses)
+        : kpis.totalExpenses;
+
+    if (inc === 0 && exp === 0) return [];
+    return [
+      { name: 'Total Income & Revenue', value: inc },
+      { name: 'Operating Expenses', value: exp },
+    ];
+  }, [dateRange, summaryData, incomeTotal, kpis.totalExpenses]);
+
+  const handleExportCsv = () => {
+    const rows = [
+      ['Metric', 'Value', 'Window', 'Currency'],
+      ['Settled Revenue', String(kpis.totalRevenue), activeWindow.label, activeOrg?.currency || 'USD'],
+      ['Billed Invoices Total', String(kpis.billedInvoiceTotal), activeWindow.label, activeOrg?.currency || 'USD'],
+      ['Total Sales Orders', String(kpis.totalOrders), activeWindow.label, 'Count'],
+      ['Active Order Volume', String(kpis.activeOrderValue), activeWindow.label, activeOrg?.currency || 'USD'],
+      ['Total CRM Customers', String(kpis.totalCustomers), activeWindow.label, 'Count'],
+      ['Total Leads', String(kpis.totalLeads), activeWindow.label, 'Count'],
+      ['Pipeline Value', String(kpis.pipelineValue), activeWindow.label, activeOrg?.currency || 'USD'],
+      ['Pending Receivables', String(kpis.pendingPaymentsAmount), 'Current', activeOrg?.currency || 'USD'],
+      ['Operating Expenses', String(kpis.totalExpenses), activeWindow.label, activeOrg?.currency || 'USD'],
+      ['Net Margin', String(kpis.netMargin), activeWindow.label, activeOrg?.currency || 'USD'],
+      ['Inventory Valuation (Cost)', String(kpis.inventoryValueCost), 'Current', activeOrg?.currency || 'USD'],
+      ['Active Projects', String(kpis.activeProjectsCount), 'Current', 'Count'],
+    ];
+    const csvContent = rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `nexora-analytics-${activeOrg?.id || 'org'}-${dateRange}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  if (loading && !summaryData && !bundle) {
     return (
-      <div className="flex items-center justify-center h-64">
-        <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-violet-600"></div>
+      <div className="space-y-6" aria-busy="true" aria-label="Loading Business Analytics">
+        <SkeletonLoader rows={4} />
       </div>
     );
   }
 
-  if (error) {
+  if (error && !bundle) {
     return (
-      <div className="p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-red-600">
-        {error}
-      </div>
+      <ErrorState
+        title="Unable to Load Business Analytics"
+        message={error}
+        onRetry={fetchSummary}
+      />
     );
   }
 
-  const revenueData = [
-    { name: 'Week 1', value: (data?.revenue?.totalRevenue || 0) * 0.2 },
-    { name: 'Week 2', value: (data?.revenue?.totalRevenue || 0) * 0.25 },
-    { name: 'Week 3', value: (data?.revenue?.totalRevenue || 0) * 0.15 },
-    { name: 'Week 4', value: (data?.revenue?.totalRevenue || 0) * 0.4 },
-  ];
-
-  const profitLossData = [
-    { name: 'Income', value: data?.profitLoss?.income || 0 },
-    { name: 'Expenses', value: data?.profitLoss?.expenses || 0 },
-  ];
+  const netProfitValue =
+    dateRange === 'all' && summaryData?.profitLoss?.netProfit !== undefined
+      ? Number(summaryData.profitLoss.netProfit) || kpis.netMargin
+      : kpis.netMargin;
 
   return (
     <div className="space-y-6">
+      {/* Header & Controls */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900 dark:text-white">Business Analytics</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400">Grounded workspace performance metrics</p>
+          <h1 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white">
+            Business Analytics
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+            Grounded multi-tenant PostgreSQL performance metrics ({activeWindow.label})
+          </p>
         </div>
-        <div className="flex items-center gap-2">
-          <div className="flex bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-1">
-            {['7d', '30d', '90d', 'All'].map((range) => (
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="Select analytics time window"
+            className="flex bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-1"
+          >
+            {DATE_RANGE_OPTIONS.map((opt) => (
               <button
-                key={range}
-                onClick={() => setDateRange(range)}
-                className={`px-3 py-1 text-xs font-medium rounded-md transition-colors ${
-                  dateRange === range 
-                    ? 'bg-violet-600 text-white' 
+                key={opt.value}
+                type="button"
+                onClick={() => setDateRange(opt.value)}
+                aria-pressed={dateRange === opt.value}
+                className={`min-h-[34px] sm:min-h-[28px] px-3 py-1 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                  dateRange === opt.value
+                    ? 'bg-violet-600 text-white'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
-                {range}
+                {opt.label}
               </button>
             ))}
           </div>
-          <button className="p-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors">
-            <Download className="w-4 h-4" />
-          </button>
+
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={fetchSummary}
+            loading={loading}
+            leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+            aria-label="Refresh analytics summary"
+          >
+            Refresh
+          </Button>
+
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={handleExportCsv}
+            leftIcon={<Download className="w-3.5 h-3.5" />}
+            aria-label="Export analytics CSV"
+          >
+            Export CSV
+          </Button>
         </div>
       </div>
 
-      {/* Stats Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-medium text-slate-500">Total Revenue</span>
-            <DollarSign className="w-4 h-4 text-emerald-500" />
-          </div>
-          <div className="text-2xl font-bold text-slate-900 dark:text-white">
-            {formatCurrency(data?.revenue?.totalRevenue || 0)}
-          </div>
-          <div className="flex items-center gap-1 mt-2 text-[10px] text-emerald-600 font-medium">
-            <TrendingUp className="w-3 h-3" />
-            <span>+12.5% from last period</span>
-          </div>
-        </div>
+      {/* Primary KPI Summary Row */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <KpiCard
+          label="Settled Revenue"
+          value={formatCurrency(kpis.totalRevenue)}
+          icon={<DollarSign className="w-4 h-4 text-emerald-500" />}
+          subtext={`Billed: ${formatCurrency(kpis.billedInvoiceTotal)} (${kpis.paidInvoiceCount} paid)`}
+          badge={renderComparisonBadge(kpis.comparisons.revenue)}
+        />
 
-        <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-medium text-slate-500">Net Profit</span>
-            <TrendingUp className="w-4 h-4 text-violet-500" />
-          </div>
-          <div className="text-2xl font-bold text-slate-900 dark:text-white">
-            {formatCurrency(data?.profitLoss?.netProfit || 0)}
-          </div>
-          <div className="flex items-center gap-1 mt-2 text-[10px] text-emerald-600 font-medium">
-            <TrendingUp className="w-3 h-3" />
-            <span>Healthy margin</span>
-          </div>
-        </div>
+        <KpiCard
+          label="Net Operating Margin"
+          value={formatCurrency(netProfitValue)}
+          icon={<TrendingUp className="w-4 h-4 text-violet-500" />}
+          subtext={`Expenses: ${formatCurrency(kpis.totalExpenses)}`}
+          badge={
+            <StatusBadge tone={netProfitValue >= 0 ? 'success' : 'warning'}>
+              {netProfitValue >= 0 ? 'Positive' : 'Deficit'}
+            </StatusBadge>
+          }
+        />
 
-        <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-medium text-slate-500">Pipeline Value</span>
-            <Target className="w-4 h-4 text-blue-500" />
-          </div>
-          <div className="text-2xl font-bold text-slate-900 dark:text-white">
-            {data?.summary?.activeLeads || 0} Leads
-          </div>
-          <div className="flex items-center gap-1 mt-2 text-[10px] text-slate-500">
-            <Calendar className="w-3 h-3" />
-            <span>Updated real-time</span>
-          </div>
-        </div>
+        <KpiCard
+          label="Lead Pipeline & Conversion"
+          value={formatCurrency(kpis.pipelineValue)}
+          icon={<Target className="w-4 h-4 text-sky-500" />}
+          subtext={`${kpis.totalLeads} leads (${kpis.openLeadsCount} open)`}
+          badge={
+            kpis.leadConversionRate !== null ? (
+              <StatusBadge tone="info">{kpis.leadConversionRate}% Win Rate</StatusBadge>
+            ) : (
+              renderComparisonBadge(kpis.comparisons.leads)
+            )
+          }
+        />
 
-        <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-medium text-slate-500">Inventory Alerts</span>
-            <AlertTriangle className="w-4 h-4 text-amber-500" />
-          </div>
-          <div className="text-2xl font-bold text-slate-900 dark:text-white">
-            {data?.summary?.lowStockAlerts || 0} SKUs
-          </div>
-          <div className="flex items-center gap-1 mt-2 text-[10px] text-amber-600 font-medium">
-            <span>Low stock threshold reached</span>
-          </div>
-        </div>
+        <KpiCard
+          label="Inventory Alerts & Valuation"
+          value={`${kpis.lowStockSkuCount + kpis.outOfStockSkuCount} SKUs`}
+          icon={<AlertTriangle className="w-4 h-4 text-amber-500" />}
+          subtext={`Cost Value: ${formatCurrency(kpis.inventoryValueCost)}`}
+          badge={
+            <StatusBadge
+              tone={kpis.lowStockSkuCount + kpis.outOfStockSkuCount > 0 ? 'warning' : 'success'}
+            >
+              {kpis.lowStockSkuCount + kpis.outOfStockSkuCount > 0
+                ? 'Restock Needed'
+                : 'Stock Healthy'}
+            </StatusBadge>
+          }
+        />
       </div>
 
-      {/* Charts Grid */}
+      {/* Primary Charts Row: Revenue & Order Trends + Income vs Expenses */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-white mb-6">Revenue Growth</h3>
-          <div className="h-64 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={revenueData}>
-                <defs>
-                  <linearGradient id="colorValue" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#6366f1" stopOpacity={0.3}/>
-                    <stop offset="95%" stopColor="#6366f1" stopOpacity={0}/>
-                  </linearGradient>
-                </defs>
-                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={chartGridStroke} opacity={isDark ? 0.25 : 0.7} />
-                <XAxis dataKey="name" fontSize={10} axisLine={false} tickLine={false} tick={{ fill: chartAxisTickColor }} />
-                <YAxis fontSize={10} axisLine={false} tickLine={false} tick={{ fill: chartAxisTickColor }} tickFormatter={(value) => `$${value/1000}k`} />
-                <Tooltip 
-                  contentStyle={chartTooltipStyle}
-                  itemStyle={chartTooltipItemStyle}
-                />
-                <Area type="monotone" dataKey="value" stroke="#6366f1" fillOpacity={1} fill="url(#colorValue)" />
-              </AreaChart>
-            </ResponsiveContainer>
+        {/* 1. Revenue, Sales & Expense Trends */}
+        <Card>
+          <CardHeader
+            title="Revenue, Sales Order & Expense Trends"
+            subtitle={`Real chronological series derived from invoices, orders, and expenses (${activeWindow.label})`}
+          />
+          <div className="pt-4">
+            {financialTrendSeries.length > 0 ? (
+              <div className="h-64 w-full min-w-0" role="region" aria-label="Revenue and Order Growth Chart">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={financialTrendSeries}>
+                    <defs>
+                      <linearGradient id="colorValue" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#7c3aed" stopOpacity={0.3} />
+                        <stop offset="95%" stopColor="#7c3aed" stopOpacity={0} />
+                      </linearGradient>
+                      <linearGradient id="colorOrders" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#10b981" stopOpacity={0.22} />
+                        <stop offset="95%" stopColor="#10b981" stopOpacity={0} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid
+                      strokeDasharray="3 3"
+                      vertical={false}
+                      stroke={chartGridStroke}
+                      opacity={isDark ? 0.25 : 0.7}
+                    />
+                    <XAxis
+                      dataKey="label"
+                      fontSize={11}
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: chartAxisTickColor }}
+                    />
+                    <YAxis
+                      fontSize={11}
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: chartAxisTickColor }}
+                      tickFormatter={(val) =>
+                        val >= 1000 ? `${Math.round(val / 1000)}k` : String(val)
+                      }
+                    />
+                    <Tooltip
+                      contentStyle={chartTooltipStyle}
+                      itemStyle={chartTooltipItemStyle}
+                      formatter={(val: any) => formatCurrency(Number(val) || 0)}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="revenue"
+                      name="Settled Revenue"
+                      stroke="#7c3aed"
+                      strokeWidth={2}
+                      fillOpacity={1}
+                      fill="url(#colorValue)"
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="ordersValue"
+                      name="Sales Order Volume"
+                      stroke="#10b981"
+                      strokeWidth={2}
+                      fillOpacity={1}
+                      fill="url(#colorOrders)"
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="expenses"
+                      name="Operating Expenses"
+                      stroke="#f43f5e"
+                      strokeWidth={2}
+                      fillOpacity={0}
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            ) : (
+              <EmptyState
+                title="No Revenue or Order Trend Data"
+                description="No paid invoices, sales orders, or operating expenses were recorded during the selected date window."
+              />
+            )}
           </div>
-        </div>
+        </Card>
 
-        <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-white mb-6">Income vs Expenses</h3>
-          <div className="h-64 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <PieChart>
-                <Pie
-                  data={profitLossData}
-                  cx="50%"
-                  cy="50%"
-                  innerRadius={60}
-                  outerRadius={80}
-                  paddingAngle={5}
-                  dataKey="value"
-                >
-                  {profitLossData.map((entry, index) => (
-                    <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
-                  ))}
-                </Pie>
-                <Tooltip 
-                  contentStyle={chartTooltipStyle}
-                  itemStyle={chartTooltipItemStyle}
-                />
-              </PieChart>
-            </ResponsiveContainer>
-            <div className="flex justify-center gap-6 mt-4">
-              {profitLossData.map((item, i) => (
-                <div key={item.name} className="flex items-center gap-2">
-                  <div className="w-3 h-3 rounded-full" style={{ backgroundColor: COLORS[i] }}></div>
-                  <span className="text-xs text-slate-500">{item.name}</span>
+        {/* 2. Income vs Operating Expenses */}
+        <Card>
+          <CardHeader
+            title="Income vs. Operating Expenses"
+            subtitle="Proportional comparison of gross inflows against operating expenditures"
+          />
+          <div className="pt-4">
+            {profitLossData.length > 0 ? (
+              <div className="h-64 w-full min-w-0 flex flex-col justify-between">
+                <div className="h-52 w-full">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={profitLossData}
+                        cx="50%"
+                        cy="50%"
+                        innerRadius={55}
+                        outerRadius={78}
+                        paddingAngle={5}
+                        dataKey="value"
+                      >
+                        {profitLossData.map((_, index) => (
+                          <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                        ))}
+                      </Pie>
+                      <Tooltip
+                        contentStyle={chartTooltipStyle}
+                        itemStyle={chartTooltipItemStyle}
+                        formatter={(val: any) => formatCurrency(Number(val) || 0)}
+                      />
+                    </PieChart>
+                  </ResponsiveContainer>
                 </div>
-              ))}
-            </div>
+                <div className="flex flex-wrap justify-center gap-6 pt-2">
+                  {profitLossData.map((item, i) => (
+                    <div key={item.name} className="flex items-center gap-2 text-xs">
+                      <span
+                        className="w-3 h-3 rounded-full shrink-0"
+                        style={{ backgroundColor: COLORS[i % COLORS.length] }}
+                      />
+                      <span className="text-slate-600 dark:text-slate-400">{item.name}:</span>
+                      <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
+                        {formatCurrency(item.value)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <EmptyState
+                title="No Income or Expense Records"
+                description="Record commercial invoices, manual income, or operating expense vouchers to view P&L allocation."
+              />
+            )}
           </div>
-        </div>
+        </Card>
+      </div>
+
+      {/* Secondary Charts Row: Lead Conversion & Customer Growth */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* 3. Lead Stage & Conversion Breakdown */}
+        <Card>
+          <CardHeader
+            title="Lead Stage & Conversion Breakdown"
+            subtitle="Active opportunity count and estimated pipeline valuation by stage"
+            icon={<Target className="w-4 h-4" />}
+          />
+          <div className="pt-4">
+            {leadStageSeries.length > 0 ? (
+              <div className="h-60 w-full min-w-0">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={leadStageSeries}>
+                    <CartesianGrid
+                      strokeDasharray="3 3"
+                      vertical={false}
+                      stroke={chartGridStroke}
+                      opacity={isDark ? 0.25 : 0.7}
+                    />
+                    <XAxis
+                      dataKey="label"
+                      fontSize={11}
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: chartAxisTickColor }}
+                    />
+                    <YAxis
+                      fontSize={11}
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: chartAxisTickColor }}
+                      allowDecimals={false}
+                    />
+                    <Tooltip contentStyle={chartTooltipStyle} />
+                    <Bar dataKey="count" name="Leads" fill="#7c3aed" radius={[6, 6, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            ) : (
+              <EmptyState
+                title="No Leads Recorded"
+                description="Add pipeline opportunities in the Leads module to inspect conversion distribution."
+                action={
+                  <Button variant="secondary" size="sm" onClick={() => setActiveModule('leads')}>
+                    Open Leads Module
+                  </Button>
+                }
+              />
+            )}
+          </div>
+        </Card>
+
+        {/* 4. Customer Growth Series */}
+        <Card>
+          <CardHeader
+            title="Customer Account Growth"
+            subtitle="Cumulative CRM account onboarding over time"
+            icon={<Users className="w-4 h-4" />}
+          />
+          <div className="pt-4">
+            {customerGrowthSeries.length > 0 ? (
+              <div className="h-60 w-full min-w-0">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart data={customerGrowthSeries}>
+                    <defs>
+                      <linearGradient id="custGrowthGrad" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#0ea5e9" stopOpacity={0.28} />
+                        <stop offset="95%" stopColor="#0ea5e9" stopOpacity={0} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid
+                      strokeDasharray="3 3"
+                      vertical={false}
+                      stroke={chartGridStroke}
+                      opacity={isDark ? 0.25 : 0.7}
+                    />
+                    <XAxis
+                      dataKey="label"
+                      fontSize={11}
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: chartAxisTickColor }}
+                    />
+                    <YAxis
+                      fontSize={11}
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: chartAxisTickColor }}
+                      allowDecimals={false}
+                    />
+                    <Tooltip contentStyle={chartTooltipStyle} />
+                    <Area
+                      type="monotone"
+                      dataKey="cumulativeCustomers"
+                      name="Cumulative Customers"
+                      stroke="#0ea5e9"
+                      strokeWidth={2}
+                      fillOpacity={1}
+                      fill="url(#custGrowthGrad)"
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            ) : (
+              <EmptyState
+                title="No Customer Growth History"
+                description="Onboard CRM customer accounts to view cumulative customer acquisition trends."
+                action={
+                  <Button variant="secondary" size="sm" onClick={() => setActiveModule('crm')}>
+                    Open CRM Module
+                  </Button>
+                }
+              />
+            )}
+          </div>
+        </Card>
+      </div>
+
+      {/* Tertiary Charts Row: Inventory Movement & Project Status Distribution */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* 5. Inventory Movement Summary */}
+        <Card>
+          <CardHeader
+            title="Inventory Movement & Stock Ledger"
+            subtitle="Stock receipts, order fulfillments, and audit adjustments"
+            icon={<Package className="w-4 h-4" />}
+          />
+          <div className="pt-4">
+            {inventoryMovementSeries.length > 0 ? (
+              <div className="h-60 w-full min-w-0">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={inventoryMovementSeries}>
+                    <CartesianGrid
+                      strokeDasharray="3 3"
+                      vertical={false}
+                      stroke={chartGridStroke}
+                      opacity={isDark ? 0.25 : 0.7}
+                    />
+                    <XAxis
+                      dataKey="label"
+                      fontSize={11}
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: chartAxisTickColor }}
+                    />
+                    <YAxis
+                      fontSize={11}
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: chartAxisTickColor }}
+                      allowDecimals={false}
+                    />
+                    <Tooltip contentStyle={chartTooltipStyle} />
+                    <Bar
+                      dataKey="totalUnits"
+                      name="Total Units Moved"
+                      fill="#10b981"
+                      radius={[6, 6, 0, 0]}
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            ) : (
+              <EmptyState
+                title="No Inventory Transactions Recorded"
+                description={`Catalog holds ${kpis.activeSkuCount} active SKUs valued at ${formatCurrency(kpis.inventoryValueCost)}. Record stock movements in Products & Inventory to view ledger velocity.`}
+                action={
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setActiveModule('products-inventory')}
+                  >
+                    Open Inventory
+                  </Button>
+                }
+              />
+            )}
+          </div>
+        </Card>
+
+        {/* 6. Project Status Distribution */}
+        <Card>
+          <CardHeader
+            title="Project Status & Execution Summary"
+            subtitle={`${kpis.activeProjectsCount} active projects · ${kpis.openTasksCount} open tasks`}
+            icon={<FolderKanban className="w-4 h-4" />}
+          />
+          <div className="pt-4">
+            {projectStatusSeries.length > 0 ? (
+              <div className="h-60 w-full min-w-0">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={projectStatusSeries}>
+                    <CartesianGrid
+                      strokeDasharray="3 3"
+                      vertical={false}
+                      stroke={chartGridStroke}
+                      opacity={isDark ? 0.25 : 0.7}
+                    />
+                    <XAxis
+                      dataKey="label"
+                      fontSize={11}
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: chartAxisTickColor }}
+                    />
+                    <YAxis
+                      fontSize={11}
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fill: chartAxisTickColor }}
+                      allowDecimals={false}
+                    />
+                    <Tooltip contentStyle={chartTooltipStyle} />
+                    <Bar
+                      dataKey="count"
+                      name="Projects"
+                      fill="#f59e0b"
+                      radius={[6, 6, 0, 0]}
+                    />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            ) : (
+              <EmptyState
+                title="No Projects Created Yet"
+                description="Create delivery projects and operational tasks to monitor execution status and resource allocation."
+                action={
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setActiveModule('projects-tasks')}
+                  >
+                    Open Projects & Tasks
+                  </Button>
+                }
+              />
+            )}
+          </div>
+        </Card>
       </div>
     </div>
   );

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { PlusCircle, X } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext.tsx';
 import { ModuleId } from '../types/nexora.ts';
-import { handleDialogKeyDown } from '../lib/appShell.ts';
+import { handleDialogKeyDown, lockBodyScroll } from '../lib/appShell.ts';
 
 interface QuickRecordModalProps {
   isOpen: boolean;
@@ -37,6 +37,7 @@ export const QuickRecordModal: React.FC<QuickRecordModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const previousActiveElementRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (initialEntityType) {
@@ -48,6 +49,14 @@ export const QuickRecordModal: React.FC<QuickRecordModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
+    previousActiveElementRef.current = (document.activeElement as HTMLElement) || null;
+    const unlockScroll = lockBodyScroll();
+
+    const timer = window.setTimeout(() => {
+      const firstFocusable = dialogRef.current?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      firstFocusable?.focus();
+    }, 10);
+
     const onKeyDown = (e: KeyboardEvent) => {
       const focusableNodes = dialogRef.current
         ? Array.from(dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
@@ -60,7 +69,12 @@ export const QuickRecordModal: React.FC<QuickRecordModalProps> = ({
       });
     };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('keydown', onKeyDown);
+      unlockScroll();
+      previousActiveElementRef.current?.focus?.();
+    };
   }, [isOpen, onClose]);
 
   if (!isOpen) return null;
@@ -111,7 +125,7 @@ export const QuickRecordModal: React.FC<QuickRecordModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close modal"
-            className="min-w-[38px] min-h-[38px] inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer shrink-0"
+            className="nx-touch-target -mr-1 inline-flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -628,14 +642,14 @@ export const QuickRecordModal: React.FC<QuickRecordModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+              className="min-h-[44px] sm:min-h-[38px] px-4 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={submitting}
-              className="px-4 py-2 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-500 disabled:opacity-50 rounded-lg cursor-pointer"
+              className="min-h-[44px] sm:min-h-[38px] px-4 py-2 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-500 disabled:opacity-50 rounded-lg cursor-pointer"
             >
               {submitting ? 'Saving to PostgreSQL...' : 'Save Record'}
             </button>

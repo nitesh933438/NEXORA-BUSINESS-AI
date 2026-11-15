@@ -56,8 +56,9 @@ export const MarketingModuleView: React.FC<{ onOpenQuickRecord: (type: string) =
         </div>
         <div className="flex items-center gap-2">
           <button 
+            type="button"
             onClick={() => onOpenQuickRecord('campaign')}
-            className="flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+            className="min-h-[44px] sm:min-h-[38px] flex items-center gap-2 px-4 py-2 bg-violet-600 hover:bg-violet-500 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer"
           >
             <Plus className="w-4 h-4" />
             <span>Create Campaign</span>
@@ -66,7 +67,7 @@ export const MarketingModuleView: React.FC<{ onOpenQuickRecord: (type: string) =
       </div>
 
       {/* Tabs */}
-      <div className="flex border-b border-slate-200 dark:border-slate-800">
+      <div role="tablist" aria-label="Marketing sections" className="flex border-b border-slate-200 dark:border-slate-800 overflow-x-auto max-w-full">
         {[
           { id: 'campaigns', label: 'Campaign Manager', icon: Megaphone },
           { id: 'segments', label: 'Audience Segments', icon: Users },
@@ -74,15 +75,18 @@ export const MarketingModuleView: React.FC<{ onOpenQuickRecord: (type: string) =
           { id: 'analytics', label: 'Marketing Analytics', icon: BarChart3 },
         ].map(tab => (
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
             key={tab.id}
             onClick={() => setActiveTab(tab.id as TabId)}
-            className={`flex items-center gap-2 px-6 py-3 text-xs font-bold transition-all border-b-2 ${
+            className={`min-h-[44px] flex items-center gap-2 px-3.5 sm:px-6 py-2.5 text-xs font-bold transition-all border-b-2 whitespace-nowrap shrink-0 cursor-pointer ${
               activeTab === tab.id
-                ? 'border-violet-600 text-violet-600'
+                ? 'border-violet-600 text-violet-600 dark:text-violet-400'
                 : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'
             }`}
           >
-            <tab.icon className="w-4 h-4" />
+            <tab.icon className="w-4 h-4 shrink-0" />
             <span>{tab.label}</span>
           </button>
         ))}

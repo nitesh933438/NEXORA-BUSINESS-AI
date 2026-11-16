@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { NEXORA_MODULES } from '../config/modules.ts';
 import { useWorkspace } from '../context/WorkspaceContext.tsx';
+import { isModuleVisibleInNav } from '../lib/appShell.ts';
 import { ModuleId, RoleType } from '../types/nexora.ts';
 
 interface ModuleWorkspaceViewProps {
@@ -56,9 +57,12 @@ export const ModuleWorkspaceView: React.FC<ModuleWorkspaceViewProps> = ({
 
   const isSuperAdminModule = moduleId === 'super-admin';
   const hasSuperAdminPrivilege = Boolean(userProfile?.isSuperAdmin);
-  const hasRoleAccess = isSuperAdminModule
-    ? hasSuperAdminPrivilege
-    : moduleConfig.allowedRoles.includes(effectiveRole);
+  const hasRoleAccess = isModuleVisibleInNav(
+    moduleConfig,
+    effectiveRole,
+    hasSuperAdminPrivilege,
+    bundle?.permissions
+  );
 
   // Sync settings form when activeOrg changes
   React.useEffect(() => {

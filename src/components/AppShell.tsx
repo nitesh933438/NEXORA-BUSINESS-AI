@@ -51,6 +51,7 @@ import { ModuleWorkspaceView } from './ModuleWorkspaceView.tsx';
 import { CommandPalette } from './CommandPalette.tsx';
 import { CreateOrgModal } from './CreateOrgModal.tsx';
 import { QuickRecordModal } from './QuickRecordModal.tsx';
+import { ThemeModeSelector } from './ui/ThemeModeSelector.tsx';
 import { CrmModuleView } from './modules/CrmModuleView.tsx';
 import { LeadsModuleView } from './modules/LeadsModuleView.tsx';
 import { SalesOrdersModuleView } from './modules/SalesOrdersModuleView.tsx';
@@ -101,6 +102,7 @@ export const AppShell: React.FC = () => {
     theme,
     resolvedTheme,
     setTheme,
+    toggleTheme,
     authInitializing,
     firebaseUser,
     userProfile,
@@ -135,14 +137,20 @@ export const AppShell: React.FC = () => {
   const sidebarCollapsed = layoutState.defaultSidebarCollapsed;
 
   const isSuperAdmin = Boolean(userProfile?.isSuperAdmin);
-  const visibleCategories = getVisibleCategoriesForRole(effectiveRole, isSuperAdmin);
+  const visibleCategories = getVisibleCategoriesForRole(
+    effectiveRole,
+    isSuperAdmin,
+    NEXORA_MODULES,
+    bundle?.permissions
+  );
 
   const currentModuleConfig =
     NEXORA_MODULES.find((m) => m.id === activeModule) || NEXORA_MODULES[0];
   const isCurrentModulePermitted = isModuleVisibleInNav(
     currentModuleConfig,
     effectiveRole,
-    isSuperAdmin
+    isSuperAdmin,
+    bundle?.permissions
   );
 
   const unreadNotificationsCount = (bundle?.notifications || []).filter((n) => !n.isRead).length;
@@ -237,17 +245,32 @@ export const AppShell: React.FC = () => {
 
           <div className="space-y-3">
             <button
+              type="button"
               onClick={signInWithGoogle}
               className="w-full min-h-[44px] py-2.5 px-4 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-500 rounded-lg transition-colors cursor-pointer"
             >
               Sign In with Google OAuth
             </button>
             <button
+              type="button"
               onClick={logoutWorkspace}
               className="w-full min-h-[44px] py-2 px-4 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white rounded-lg transition-colors cursor-pointer"
             >
               ← Return to Public Landing Page
             </button>
+          </div>
+
+          <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              Appearance Mode
+            </span>
+            <ThemeModeSelector
+              theme={theme}
+              resolvedTheme={resolvedTheme}
+              onChange={setTheme}
+              ariaLabel="Auth screen theme preference selector"
+              size="sm"
+            />
           </div>
 
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
@@ -696,58 +719,32 @@ export const AppShell: React.FC = () => {
               </kbd>
             </button>
 
-            {/* Three-State Theme Selector: Light, Dark, System (visible on sm+ in header; also inside Mobile Drawer for <768px) */}
-            <div
-              role="group"
-              aria-label="Theme preference selector"
-              className="hidden sm:inline-flex items-center p-1 rounded-lg bg-slate-100 dark:bg-slate-800/90 border border-slate-200 dark:border-slate-700"
+            {/* Three-State Theme Selector: Light, Dark, System */}
+            <ThemeModeSelector
+              theme={theme}
+              resolvedTheme={resolvedTheme}
+              onChange={setTheme}
+              size="sm"
+              ariaLabel="Workspace header theme preference selector"
+              className="inline-flex"
+            />
+
+            {/* Compact 1-tap Light/Dark/System cycle button on mobile (<640px) */}
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={`Switch theme mode (currently ${theme}, ${resolvedTheme})`}
+              title={`Theme: ${theme === 'system' ? `System (${resolvedTheme})` : theme} — Tap to switch`}
+              className="sm:hidden min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer shrink-0"
             >
-              <button
-                type="button"
-                onClick={() => setTheme('light')}
-                aria-pressed={theme === 'light'}
-                aria-label="Light theme"
-                title="Light theme"
-                className={`min-w-[32px] min-h-[30px] px-2 py-1 rounded-md inline-flex items-center justify-center gap-1 text-[11px] font-medium transition-colors cursor-pointer ${
-                  theme === 'light'
-                    ? 'bg-white dark:bg-slate-900 text-amber-600 dark:text-amber-400 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <Sun className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden xl:inline">Light</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setTheme('dark')}
-                aria-pressed={theme === 'dark'}
-                aria-label="Dark theme"
-                title="Dark theme"
-                className={`min-w-[32px] min-h-[30px] px-2 py-1 rounded-md inline-flex items-center justify-center gap-1 text-[11px] font-medium transition-colors cursor-pointer ${
-                  theme === 'dark'
-                    ? 'bg-white dark:bg-slate-900 text-violet-600 dark:text-violet-400 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <Moon className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden xl:inline">Dark</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setTheme('system')}
-                aria-pressed={theme === 'system'}
-                aria-label={`System theme (currently ${resolvedTheme})`}
-                title={`System theme (currently ${resolvedTheme})`}
-                className={`min-w-[32px] min-h-[30px] px-2 py-1 rounded-md inline-flex items-center justify-center gap-1 text-[11px] font-medium transition-colors cursor-pointer ${
-                  theme === 'system'
-                    ? 'bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <Monitor className="w-3.5 h-3.5 shrink-0" />
-                <span className="hidden xl:inline">System</span>
-              </button>
-            </div>
+              {theme === 'light' ? (
+                <Sun className="w-4 h-4 text-amber-500" />
+              ) : theme === 'dark' ? (
+                <Moon className="w-4 h-4 text-violet-400" />
+              ) : (
+                <Monitor className="w-4 h-4 text-emerald-500" />
+              )}
+            </button>
 
             {/* Notification Center Quick Access */}
             <button

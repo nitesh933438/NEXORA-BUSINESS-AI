@@ -148,8 +148,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   const activeWindow = useMemo(() => resolveDateWindow(dateRange), [dateRange]);
 
   const kpis = useMemo(
-    () => computeDashboardKpiMetrics(bundle, dateRange),
-    [bundle, dateRange]
+    () => computeDashboardKpiMetrics(bundle, dateRange, Date.now(), activeOrg?.timezone),
+    [bundle, dateRange, activeOrg?.timezone]
   );
 
   const financialSeries = useMemo(
@@ -1052,7 +1052,12 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
           {NEXORA_MODULES.map((mod) => {
-            const hasAccess = isModuleVisibleInNav(mod, effectiveRole, isSuperAdmin);
+            const hasAccess = isModuleVisibleInNav(
+              mod,
+              effectiveRole,
+              isSuperAdmin,
+              bundle?.permissions
+            );
             return (
               <button
                 key={mod.id}

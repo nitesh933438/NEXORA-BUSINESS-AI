@@ -15,8 +15,11 @@ import {
   products,
   quotationItems,
   quotations,
+  warehouses,
+  warehouseStock,
 } from './schema.ts';
 import { AppSecurityError, sanitizeText, validatePositiveAmount } from '../lib/validation.ts';
+import { addDaysToIsoDate, sanitizeCustomerNotesForLeadAccess } from '../lib/crmModule.ts';
 import { logSecurityEvent } from '../lib/securityLogger.ts';
 import { sendSystemNotificationWorkflow } from './phase6Workflows.ts';
 import { publishBusinessEvent } from './phase7AutomationEngine.ts';
@@ -333,7 +336,12 @@ export async function upsertCustomerWorkflow(
   return customerResult;
 }
 
-export async function getCustomerProfile360(organizationId: number, customerId: number) {
+export async function getCustomerProfile360(
+  organizationId: number,
+  customerId: number,
+  options?: { includeConvertedLeads?: boolean }
+) {
+  const includeConvertedLeads = options?.includeConvertedLeads === true;
   const custRows = await db
     .select()
     .from(customers)
@@ -363,12 +371,14 @@ export async function getCustomerProfile360(organizationId: number, customerId: 
       .from(invoices)
       .where(and(eq(invoices.organizationId, organizationId), eq(invoices.customerId, customerId)))
       .orderBy(desc(invoices.createdAt)),
-    db
-      .select()
-      .from(leads)
-      .where(
-        and(eq(leads.organizationId, organizationId), eq(leads.convertedCustomerId, customerId))
-      ),
+    includeConvertedLeads
+      ? db
+          .select()
+          .from(leads)
+          .where(
+            and(eq(leads.organizationId, organizationId), eq(leads.convertedCustomerId, customerId))
+          )
+      : Promise.resolve([]),
     db
       .select()
       .from(auditLogs)
@@ -393,13 +403,18 @@ export async function getCustomerProfile360(organizationId: number, customerId: 
     (p) => p.invoiceId !== null && invoiceIds.has(p.invoiceId)
   );
 
+  const sanitizedCustomer = {
+    ...customer,
+    notes: sanitizeCustomerNotesForLeadAccess(customer.notes, includeConvertedLeads),
+  };
+
   return {
-    customer,
+    customer: sanitizedCustomer,
     orders: custOrders,
     quotations: custQuotations,
     invoices: custInvoices,
     payments: custPayments,
-    convertedLeads: custLeads,
+    convertedLeads: includeConvertedLeads ? custLeads : [],
     activityLogs: custAuditLogs,
     activities: custAuditLogs,
   };
@@ -409,13 +424,98 @@ export async function importCustomersBatchWorkflow(
   organizationId: number,
   actorUserId: number,
   actorEmail: string,
-  rows: Array<Record<string, any>>
+  rows: Array<Record<string, any>>,
+  options?: { onBeforeInsertRow?: (index: number, row: Record<string, any>) => void | Promise<void> }
 ) {
   if (!Array.isArray(rows) || rows.length === 0) {
     throw new AppSecurityError(400, 'EMPTY_IMPORT', 'No customer rows provided for import.');
   }
   if (rows.length > 500) {
     throw new AppSecurityError(400, 'IMPORT_LIMIT_EXCEEDED', 'Maximum 500 rows per CSV import batch.');
+  }
+
+  const normalizedRows: Array<{
+    name: string;
+    email: string;
+    phone: string | null;
+    company: string | null;
+    address: string | null;
+    taxId: string | null;
+    notes: string | null;
+    status: string;
+    isArchived: boolean;
+    followUpDate: string | null;
+    lifetimeValue: string;
+  }> = [];
+  const validationErrors: string[] = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || typeof r !== 'object' || Array.isArray(r)) {
+      validationErrors.push(`Row ${i + 1}: Must be a valid customer object.`);
+      continue;
+    }
+
+    const name = sanitizeText(r.name, 140);
+    const email = sanitizeText(r.email, 160).toLowerCase();
+
+    if (name.length < 2 || !EMAIL_REGEX.test(email)) {
+      validationErrors.push(`Row ${i + 1}: Invalid name or email ('${name}', '${email}')`);
+      continue;
+    }
+
+    let lifetimeValue = '0.00';
+    try {
+      lifetimeValue = validatePositiveAmount(r.lifetimeValue ?? 0, 'Lifetime value', true);
+    } catch (err: any) {
+      validationErrors.push(`Row ${i + 1}: ${err?.message || 'Invalid lifetimeValue'}`);
+      continue;
+    }
+
+    const rawStatus = r.status !== undefined && r.status !== null ? sanitizeText(r.status, 32).toLowerCase() : '';
+    const allowedStatuses = new Set(['active', 'onboarding', 'churn_risk', 'archived']);
+    if (rawStatus && !allowedStatuses.has(rawStatus)) {
+      validationErrors.push(`Row ${i + 1}: Unsupported customer status '${rawStatus}'.`);
+      continue;
+    }
+    const status = rawStatus || 'active';
+
+    let followUpDate: string | null = null;
+    if (r.followUpDate !== undefined && r.followUpDate !== null && String(r.followUpDate).trim() !== '') {
+      const rawDate = sanitizeText(r.followUpDate, 20);
+      try {
+        followUpDate = addDaysToIsoDate(rawDate, 0);
+      } catch {
+        validationErrors.push(`Row ${i + 1}: Invalid followUpDate '${rawDate}'. Expected valid YYYY-MM-DD.`);
+        continue;
+      }
+    }
+
+    normalizedRows.push({
+      name,
+      email,
+      phone: sanitizeText(r.phone, 40) || null,
+      company: sanitizeText(r.company, 140) || null,
+      address: sanitizeText(r.address, 400) || null,
+      taxId: sanitizeText(r.taxId, 64) || null,
+      notes: sanitizeText(r.notes, 500) || null,
+      status,
+      isArchived: status === 'archived',
+      followUpDate,
+      lifetimeValue,
+    });
+  }
+
+  // Atomic pre-validation: reject the entire batch before opening any DB transaction
+  // if ANY row fails validation, ensuring zero partial inserts.
+  if (validationErrors.length > 0) {
+    const preview = validationErrors.slice(0, 5).join('; ');
+    const suffix = validationErrors.length > 5 ? ` (+${validationErrors.length - 5} more)` : '';
+    throw new AppSecurityError(
+      400,
+      'CSV_VALIDATION_FAILED',
+      `CSV batch validation failed (${validationErrors.length} invalid row${validationErrors.length === 1 ? '' : 's'}): ${preview}${suffix}`
+    );
   }
 
   return await db.transaction(async (tx) => {
@@ -427,38 +527,22 @@ export async function importCustomersBatchWorkflow(
     const seenEmails = new Set(existingCustomers.map((c) => c.email.toLowerCase()));
     const imported: any[] = [];
     const skippedDuplicates: string[] = [];
-    const validationErrors: string[] = [];
 
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i];
-      const name = sanitizeText(r.name, 140);
-      const email = sanitizeText(r.email, 160).toLowerCase();
-
-      if (name.length < 2 || !EMAIL_REGEX.test(email)) {
-        validationErrors.push(`Row ${i + 1}: Invalid name or email ('${name}', '${email}')`);
+    for (let i = 0; i < normalizedRows.length; i++) {
+      const rowData = normalizedRows[i];
+      if (seenEmails.has(rowData.email)) {
+        skippedDuplicates.push(rowData.email);
         continue;
       }
 
-      if (seenEmails.has(email)) {
-        skippedDuplicates.push(email);
-        continue;
-      }
+      seenEmails.add(rowData.email);
+      await options?.onBeforeInsertRow?.(i, rowData);
 
-      seenEmails.add(email);
       const [created] = await tx
         .insert(customers)
         .values({
           organizationId,
-          name,
-          email,
-          phone: sanitizeText(r.phone, 40) || null,
-          company: sanitizeText(r.company, 140) || null,
-          address: sanitizeText(r.address, 400) || null,
-          taxId: sanitizeText(r.taxId, 64) || null,
-          notes: sanitizeText(r.notes, 500) || null,
-          status: 'active',
-          isArchived: false,
-          lifetimeValue: validatePositiveAmount(r.lifetimeValue ?? 0, 'Lifetime value', true),
+          ...rowData,
         })
         .returning();
 
@@ -483,7 +567,7 @@ export async function importCustomersBatchWorkflow(
     return {
       importedCount: imported.length,
       skippedDuplicates,
-      validationErrors,
+      validationErrors: [],
       customers: imported,
     };
   });
@@ -602,9 +686,18 @@ export async function upsertLeadWorkflow(
           title,
           contactName,
           email,
-          phone: sanitizeText(payload.phone, 40) || existing.phone,
-          company: sanitizeText(payload.company, 140) || existing.company,
-          source: sanitizeText(payload.source || existing.source, 80),
+          phone:
+            payload.phone !== undefined
+              ? sanitizeText(payload.phone, 40) || null
+              : existing.phone,
+          company:
+            payload.company !== undefined
+              ? sanitizeText(payload.company, 140) || null
+              : existing.company,
+          source:
+            payload.source !== undefined
+              ? sanitizeText(payload.source, 80) || existing.source
+              : existing.source,
           stage,
           priority,
           estimatedValue,
@@ -859,6 +952,38 @@ export async function createSalesOrderWorkflow(
 
     const shouldDeductStock = ['confirmed', 'processing', 'completed'].includes(status);
 
+    let explicitWarehouseId: number | null = null;
+    if (
+      payload.warehouseId !== undefined &&
+      payload.warehouseId !== null &&
+      payload.warehouseId !== ''
+    ) {
+      const parsedWh = Number(payload.warehouseId);
+      if (!Number.isFinite(parsedWh) || !Number.isInteger(parsedWh) || parsedWh <= 0) {
+        throw new AppSecurityError(400, 'INVALID_WAREHOUSE', 'Warehouse ID must be a valid positive integer.');
+      }
+      const whRows = await tx
+        .select()
+        .from(warehouses)
+        .where(and(eq(warehouses.id, parsedWh), eq(warehouses.organizationId, organizationId)));
+      if (whRows.length === 0) {
+        throw new AppSecurityError(403, 'CROSS_TENANT_REFERENCE', 'Warehouse does not belong to this organization.');
+      }
+      if (whRows[0].status !== 'active') {
+        throw new AppSecurityError(
+          400,
+          'WAREHOUSE_INACTIVE',
+          `Warehouse '${whRows[0].name}' is ${whRows[0].status} and cannot fulfill orders.`
+        );
+      }
+      explicitWarehouseId = parsedWh;
+    }
+
+    const orgWarehouses = await tx
+      .select({ id: warehouses.id, status: warehouses.status })
+      .from(warehouses)
+      .where(eq(warehouses.organizationId, organizationId));
+
     // Aggregate quantities per productId and lock product rows in deterministic order (SELECT ... FOR UPDATE)
     const requestedByProduct = new Map<number, number>();
     for (const item of computed.items) {
@@ -871,6 +996,14 @@ export async function createSalesOrderWorkflow(
     }
 
     const sortedProductIds = Array.from(requestedByProduct.keys()).sort((a, b) => a - b);
+    if (shouldDeductStock && sortedProductIds.length > 0 && explicitWarehouseId === null && orgWarehouses.length > 0) {
+      throw new AppSecurityError(
+        400,
+        'WAREHOUSE_REQUIRED_FOR_FULFILLMENT',
+        'Fulfillment warehouse is required when confirming a sales order with catalog products.'
+      );
+    }
+
     const lockedProducts = new Map<number, typeof products.$inferSelect>();
 
     for (const pid of sortedProductIds) {
@@ -897,7 +1030,7 @@ export async function createSalesOrderWorkflow(
       }
 
       const prod = prodRows[0];
-      if (prod.isArchived) {
+      if (prod.isArchived && shouldDeductStock) {
         throw new AppSecurityError(
           400,
           'PRODUCT_ARCHIVED',
@@ -913,6 +1046,30 @@ export async function createSalesOrderWorkflow(
           'INSUFFICIENT_STOCK',
           `Insufficient available stock for '${prod.name}' (${prod.sku}): available ${availableQty}, requested ${totalReqQty}.`
         );
+      }
+
+      if (shouldDeductStock && explicitWarehouseId !== null) {
+        await tx.execute(
+          sql`SELECT id FROM warehouse_stock WHERE organization_id = ${organizationId} AND warehouse_id = ${explicitWarehouseId} AND product_id = ${pid} FOR UPDATE`
+        );
+        const [whStock] = await tx
+          .select()
+          .from(warehouseStock)
+          .where(
+            and(
+              eq(warehouseStock.organizationId, organizationId),
+              eq(warehouseStock.warehouseId, explicitWarehouseId),
+              eq(warehouseStock.productId, pid)
+            )
+          );
+        const whAvailable = (whStock?.quantity ?? 0) - (whStock?.reservedQuantity ?? 0);
+        if (!allowNegativeStock && whAvailable < totalReqQty) {
+          throw new AppSecurityError(
+            400,
+            'INSUFFICIENT_WAREHOUSE_STOCK',
+            `Insufficient available warehouse stock for '${prod.name}' (${prod.sku}): available ${whAvailable}, requested ${totalReqQty}.`
+          );
+        }
       }
 
       lockedProducts.set(pid, prod);
@@ -991,9 +1148,40 @@ export async function createSalesOrderWorkflow(
           })
           .where(eq(products.id, prod.id));
 
+        if (explicitWarehouseId !== null) {
+          const [whStock] = await tx
+            .select()
+            .from(warehouseStock)
+            .where(
+              and(
+                eq(warehouseStock.organizationId, organizationId),
+                eq(warehouseStock.warehouseId, explicitWarehouseId),
+                eq(warehouseStock.productId, prod.id)
+              )
+            );
+          if (whStock) {
+            await tx
+              .update(warehouseStock)
+              .set({
+                quantity: whStock.quantity - item.quantity,
+                updatedAt: new Date(),
+              })
+              .where(eq(warehouseStock.id, whStock.id));
+          } else {
+            await tx.insert(warehouseStock).values({
+              organizationId,
+              warehouseId: explicitWarehouseId,
+              productId: prod.id,
+              quantity: -item.quantity,
+              reservedQuantity: 0,
+            });
+          }
+        }
+
         await tx.insert(inventoryTransactions).values({
           organizationId,
           productId: prod.id,
+          warehouseId: explicitWarehouseId,
           type: 'out',
           quantity: item.quantity,
           unitCost: prod.purchasePrice || '0.00',
@@ -1032,7 +1220,8 @@ export async function updateSalesOrderStatusWorkflow(
   actorEmail: string,
   orderId: number,
   newStatus: string,
-  note?: string
+  note?: string,
+  warehouseIdRaw?: number | string | null
 ) {
   if (!['draft', 'confirmed', 'processing', 'completed', 'cancelled'].includes(newStatus)) {
     throw new AppSecurityError(400, 'INVALID_ORDER_STATUS', `Invalid order status '${newStatus}'.`);
@@ -1062,13 +1251,55 @@ export async function updateSalesOrderStatusWorkflow(
       );
     }
 
-    if (order.status === 'cancelled' && newStatus !== 'cancelled') {
+    const allowedTransitions: Record<string, string[]> = {
+      draft: ['confirmed', 'cancelled'],
+      confirmed: ['processing', 'completed', 'cancelled'],
+      processing: ['completed', 'cancelled'],
+      completed: [],
+      cancelled: [],
+    };
+
+    const allowed = allowedTransitions[order.status] || [];
+    if (!allowed.includes(newStatus)) {
       throw new AppSecurityError(
         400,
         'INVALID_STATUS_TRANSITION',
-        'Cancelled orders cannot be reopened directly. Create a new order instead.'
+        `Invalid status transition from '${order.status}' to '${newStatus}'.`
       );
     }
+
+    let explicitWarehouseId: number | null = null;
+    if (
+      newStatus !== 'cancelled' &&
+      warehouseIdRaw !== undefined &&
+      warehouseIdRaw !== null &&
+      warehouseIdRaw !== ''
+    ) {
+      const parsedWh = Number(warehouseIdRaw);
+      if (!Number.isFinite(parsedWh) || !Number.isInteger(parsedWh) || parsedWh <= 0) {
+        throw new AppSecurityError(400, 'INVALID_WAREHOUSE', 'Warehouse ID must be a valid positive integer.');
+      }
+      const whRows = await tx
+        .select()
+        .from(warehouses)
+        .where(and(eq(warehouses.id, parsedWh), eq(warehouses.organizationId, organizationId)));
+      if (whRows.length === 0) {
+        throw new AppSecurityError(403, 'CROSS_TENANT_REFERENCE', 'Warehouse does not belong to this organization.');
+      }
+      if (whRows[0].status !== 'active') {
+        throw new AppSecurityError(
+          400,
+          'WAREHOUSE_INACTIVE',
+          `Warehouse '${whRows[0].name}' is ${whRows[0].status} and cannot fulfill orders.`
+        );
+      }
+      explicitWarehouseId = parsedWh;
+    }
+
+    const orgWarehouses = await tx
+      .select({ id: warehouses.id })
+      .from(warehouses)
+      .where(eq(warehouses.organizationId, organizationId));
 
     const [orgRow] = await tx
       .select({ allowNegativeStock: organizations.allowNegativeStock })
@@ -1097,6 +1328,14 @@ export async function updateSalesOrderStatusWorkflow(
       }
 
       const sortedPids = Array.from(requestedByProduct.keys()).sort((a, b) => a - b);
+      if (sortedPids.length > 0 && explicitWarehouseId === null && orgWarehouses.length > 0) {
+        throw new AppSecurityError(
+          400,
+          'WAREHOUSE_REQUIRED_FOR_FULFILLMENT',
+          'Fulfillment warehouse is required when confirming a sales order with catalog products.'
+        );
+      }
+
       for (const pid of sortedPids) {
         await tx.execute(
           sql`SELECT id FROM products WHERE id = ${pid} AND organization_id = ${organizationId} FOR UPDATE`
@@ -1106,14 +1345,53 @@ export async function updateSalesOrderStatusWorkflow(
           .from(products)
           .where(and(eq(products.id, pid), eq(products.organizationId, organizationId)));
 
+        if (!prod) {
+          throw new AppSecurityError(
+            404,
+            'PRODUCT_NOT_FOUND',
+            `Catalog product #${pid} referenced by this order no longer exists.`
+          );
+        }
+        if (prod.isArchived) {
+          throw new AppSecurityError(
+            400,
+            'PRODUCT_ARCHIVED',
+            `Product '${prod.name}' (${prod.sku}) is archived and cannot be fulfilled.`
+          );
+        }
+
         const reqQty = requestedByProduct.get(pid) || 0;
-        const availableQty = (prod?.stockQuantity ?? 0) - (prod?.reservedQuantity ?? 0);
-        if (!prod || (!allowNegativeStock && availableQty < reqQty)) {
+        const availableQty = (prod.stockQuantity ?? 0) - (prod.reservedQuantity ?? 0);
+        if (!allowNegativeStock && availableQty < reqQty) {
           throw new AppSecurityError(
             400,
             'INSUFFICIENT_STOCK',
             `Insufficient available stock to confirm order for '${prod?.name || 'Product'}'.`
           );
+        }
+
+        if (explicitWarehouseId !== null) {
+          await tx.execute(
+            sql`SELECT id FROM warehouse_stock WHERE organization_id = ${organizationId} AND warehouse_id = ${explicitWarehouseId} AND product_id = ${pid} FOR UPDATE`
+          );
+          const [whStock] = await tx
+            .select()
+            .from(warehouseStock)
+            .where(
+              and(
+                eq(warehouseStock.organizationId, organizationId),
+                eq(warehouseStock.warehouseId, explicitWarehouseId),
+                eq(warehouseStock.productId, pid)
+              )
+            );
+          const whAvailable = (whStock?.quantity ?? 0) - (whStock?.reservedQuantity ?? 0);
+          if (!allowNegativeStock && whAvailable < reqQty) {
+            throw new AppSecurityError(
+              400,
+              'INSUFFICIENT_WAREHOUSE_STOCK',
+              `Insufficient available warehouse stock to confirm order for '${prod.name}'.`
+            );
+          }
         }
       }
 
@@ -1136,9 +1414,40 @@ export async function updateSalesOrderStatusWorkflow(
             })
             .where(eq(products.id, prod.id));
 
+          if (explicitWarehouseId !== null) {
+            const [whStock] = await tx
+              .select()
+              .from(warehouseStock)
+              .where(
+                and(
+                  eq(warehouseStock.organizationId, organizationId),
+                  eq(warehouseStock.warehouseId, explicitWarehouseId),
+                  eq(warehouseStock.productId, prod.id)
+                )
+              );
+            if (whStock) {
+              await tx
+                .update(warehouseStock)
+                .set({
+                  quantity: whStock.quantity - item.quantity,
+                  updatedAt: new Date(),
+                })
+                .where(eq(warehouseStock.id, whStock.id));
+            } else {
+              await tx.insert(warehouseStock).values({
+                organizationId,
+                warehouseId: explicitWarehouseId,
+                productId: prod.id,
+                quantity: -item.quantity,
+                reservedQuantity: 0,
+              });
+            }
+          }
+
           await tx.insert(inventoryTransactions).values({
             organizationId,
             productId: prod.id,
+            warehouseId: explicitWarehouseId,
             type: 'out',
             quantity: item.quantity,
             unitCost: prod.purchasePrice || '0.00',
@@ -1165,6 +1474,69 @@ export async function updateSalesOrderStatusWorkflow(
         );
       }
 
+      // Inspect original fulfillment ledger entries to verify exact warehouse provenance before restoring
+      const fulfillmentLogs = await tx
+        .select()
+        .from(inventoryTransactions)
+        .where(
+          and(
+            eq(inventoryTransactions.organizationId, organizationId),
+            eq(inventoryTransactions.referenceType, 'sales_order'),
+            eq(inventoryTransactions.referenceId, String(order.id)),
+            eq(inventoryTransactions.type, 'out')
+          )
+        );
+      const warehousesSetByProduct = new Map<number, Set<number | null>>();
+      for (const log of fulfillmentLogs) {
+        const existingSet = warehousesSetByProduct.get(log.productId) || new Set<number | null>();
+        existingSet.add(log.warehouseId ?? null);
+        warehousesSetByProduct.set(log.productId, existingSet);
+      }
+
+      const warehouseByProduct = new Map<number, number | null>();
+      for (const pid of sortedPids) {
+        const whSet = warehousesSetByProduct.get(pid);
+        if (!whSet || whSet.size === 0 || whSet.size > 1) {
+          throw new AppSecurityError(
+            409,
+            'AMBIGUOUS_WAREHOUSE_PROVENANCE',
+            `Cannot restore stock on cancellation for product #${pid}: fulfillment warehouse provenance is missing or ambiguous.`
+          );
+        }
+        const recordedWhId = Array.from(whSet)[0];
+        if (recordedWhId === null) {
+          const existingWhStock = await tx
+            .select({ id: warehouseStock.id })
+            .from(warehouseStock)
+            .where(
+              and(
+                eq(warehouseStock.organizationId, organizationId),
+                eq(warehouseStock.productId, pid)
+              )
+            );
+          if (orgWarehouses.length > 0 || existingWhStock.length > 0) {
+            throw new AppSecurityError(
+              409,
+              'AMBIGUOUS_WAREHOUSE_PROVENANCE',
+              `Cannot restore stock on cancellation for product #${pid}: fulfillment ledger is missing warehouse provenance.`
+            );
+          }
+        } else {
+          const [whRow] = await tx
+            .select({ id: warehouses.id })
+            .from(warehouses)
+            .where(and(eq(warehouses.id, recordedWhId), eq(warehouses.organizationId, organizationId)));
+          if (!whRow) {
+            throw new AppSecurityError(
+              409,
+              'AMBIGUOUS_WAREHOUSE_PROVENANCE',
+              `Cannot restore stock on cancellation for product #${pid}: original warehouse #${recordedWhId} no longer exists in this organization.`
+            );
+          }
+        }
+        warehouseByProduct.set(pid, recordedWhId);
+      }
+
       for (const item of items) {
         if (item.productId !== null) {
           const [prod] = await tx
@@ -1185,9 +1557,44 @@ export async function updateSalesOrderStatusWorkflow(
               })
               .where(eq(products.id, prod.id));
 
+            const restoreWarehouseId = warehouseByProduct.get(prod.id) ?? null;
+            if (restoreWarehouseId !== null) {
+              await tx.execute(
+                sql`SELECT id FROM warehouse_stock WHERE organization_id = ${organizationId} AND warehouse_id = ${restoreWarehouseId} AND product_id = ${prod.id} FOR UPDATE`
+              );
+              const [whStock] = await tx
+                .select()
+                .from(warehouseStock)
+                .where(
+                  and(
+                    eq(warehouseStock.organizationId, organizationId),
+                    eq(warehouseStock.warehouseId, restoreWarehouseId),
+                    eq(warehouseStock.productId, prod.id)
+                  )
+                );
+              if (whStock) {
+                await tx
+                  .update(warehouseStock)
+                  .set({
+                    quantity: whStock.quantity + item.quantity,
+                    updatedAt: new Date(),
+                  })
+                  .where(eq(warehouseStock.id, whStock.id));
+              } else {
+                await tx.insert(warehouseStock).values({
+                  organizationId,
+                  warehouseId: restoreWarehouseId,
+                  productId: prod.id,
+                  quantity: item.quantity,
+                  reservedQuantity: 0,
+                });
+              }
+            }
+
             await tx.insert(inventoryTransactions).values({
               organizationId,
               productId: prod.id,
+              warehouseId: restoreWarehouseId,
               type: 'in',
               quantity: item.quantity,
               unitCost: prod.purchasePrice || '0.00',

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -20,13 +20,13 @@ import {
   FolderKanban,
   Package,
   RefreshCw,
-  ShoppingBag,
   Target,
   TrendingDown,
   TrendingUp,
   Users,
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext.tsx';
+import { buildCsvDocument } from '../lib/csv.ts';
 import { auth } from '../lib/firebase.ts';
 import {
   buildCustomerGrowthSeries,
@@ -35,12 +35,16 @@ import {
   buildLeadStageDistribution,
   buildProjectStatusDistribution,
   computeDashboardKpiMetrics,
+  computeRecognizedIncomeTotal,
+  createAnalyticsRequestGuard,
   DashboardDateRange,
   filterRecordsByDateWindow,
   PeriodComparison,
+  resolveAnalyticsErrorViewState,
   resolveDateWindow,
 } from '../lib/dashboardAnalytics.ts';
 import {
+  AlertBanner,
   Button,
   Card,
   CardHeader,
@@ -92,11 +96,22 @@ function renderComparisonBadge(comp: PeriodComparison): React.ReactNode {
 }
 
 export const AnalyticsDashboardView: React.FC = () => {
-  const { activeOrg, bundle, formatCurrency, resolvedTheme, setActiveModule } = useWorkspace();
+  const {
+    activeOrg,
+    bundle,
+    error: workspaceBundleError,
+    formatCurrency,
+    resolvedTheme,
+    setActiveModule,
+    refreshWorkspace,
+  } = useWorkspace();
   const [loading, setLoading] = useState(true);
   const [summaryData, setSummaryData] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
   const [dateRange, setDateRange] = useState<DashboardDateRange>('all');
+
+  const requestGuardRef = useRef(createAnalyticsRequestGuard());
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const isDark = resolvedTheme === 'dark';
   const chartGridStroke = isDark ? '#334155' : '#e2e8f0';
@@ -121,34 +136,64 @@ export const AnalyticsDashboardView: React.FC = () => {
     color: isDark ? '#a78bfa' : '#6d28d9',
   };
 
+  const activeOrgId = activeOrg?.id ?? null;
+
   const fetchSummary = useCallback(async () => {
-    if (!activeOrg) return;
+    if (!activeOrgId) return;
+
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const reqId = requestGuardRef.current.beginRequest(activeOrgId);
     setLoading(true);
     setError(null);
+
     try {
       const token = await auth.currentUser?.getIdToken();
-      const res = await fetch(`/api/organizations/${activeOrg.id}/analytics/summary`, {
+      const res = await fetch(`/api/organizations/${activeOrgId}/analytics/summary`, {
         headers: { Authorization: `Bearer ${token}` },
+        signal: controller.signal,
       });
-      const result = await res.json();
-      if (!res.ok) throw new Error(result.error || 'Failed to load analytics');
-      setSummaryData(result);
+      const result = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(result.error || 'Failed to load analytics summary');
+      }
+      if (requestGuardRef.current.isCurrent(activeOrgId, reqId)) {
+        setSummaryData(result);
+        setError(null);
+      }
     } catch (err: any) {
-      setError(err.message || 'Unable to load analytics summary');
+      if (err?.name === 'AbortError') return;
+      if (requestGuardRef.current.isCurrent(activeOrgId, reqId)) {
+        setError(err.message || 'Unable to load analytics summary');
+      }
     } finally {
-      setLoading(false);
+      if (requestGuardRef.current.isCurrent(activeOrgId, reqId)) {
+        setLoading(false);
+      }
     }
-  }, [activeOrg]);
+  }, [activeOrgId]);
 
   useEffect(() => {
-    fetchSummary();
-  }, [fetchSummary]);
+    requestGuardRef.current.switchOrganization(activeOrgId);
+    setSummaryData(null);
+    setError(null);
+    if (activeOrgId) {
+      fetchSummary();
+    } else {
+      setLoading(false);
+    }
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, [activeOrgId, fetchSummary]);
 
   const activeWindow = useMemo(() => resolveDateWindow(dateRange), [dateRange]);
 
   const kpis = useMemo(
-    () => computeDashboardKpiMetrics(bundle, dateRange),
-    [bundle, dateRange]
+    () => computeDashboardKpiMetrics(bundle, dateRange, Date.now(), activeOrg?.timezone),
+    [bundle, dateRange, activeOrg?.timezone]
   );
 
   const financialTrendSeries = useMemo(
@@ -191,53 +236,45 @@ export const AnalyticsDashboardView: React.FC = () => {
     [bundle?.projects]
   );
 
-  // Income vs Expenses distribution using real API summary or date-filtered bundle
-  const incomeTotal = useMemo(() => {
-    const incomesInWindow = filterRecordsByDateWindow(bundle?.incomes, activeWindow, [
-      'incomeDate',
-      'createdAt',
-    ]);
-    const manualIncome = incomesInWindow.reduce(
-      (sum, inc) => sum + (Number(inc.amount) || 0),
-      0
-    );
-    return kpis.totalRevenue + manualIncome;
-  }, [bundle?.incomes, activeWindow, kpis.totalRevenue]);
+  // LOW-2: Recognized income strictly sums settled invoice/payment collections + settled ('paid') non-duplicate direct incomes
+  const recognizedIncome = useMemo(
+    () => computeRecognizedIncomeTotal(bundle, dateRange),
+    [bundle, dateRange]
+  );
 
   const profitLossData = useMemo(() => {
-    const inc =
-      dateRange === 'all' && summaryData?.profitLoss?.income !== undefined
-        ? Math.max(Number(summaryData.profitLoss.income) || 0, incomeTotal)
-        : incomeTotal;
-    const exp =
-      dateRange === 'all' && summaryData?.profitLoss?.expenses !== undefined
-        ? Math.max(Number(summaryData.profitLoss.expenses) || 0, kpis.totalExpenses)
-        : kpis.totalExpenses;
+    const inc = recognizedIncome.totalRecognizedIncome;
+    const exp = kpis.totalExpenses;
 
     if (inc === 0 && exp === 0) return [];
     return [
       { name: 'Total Income & Revenue', value: inc },
       { name: 'Operating Expenses', value: exp },
     ];
-  }, [dateRange, summaryData, incomeTotal, kpis.totalExpenses]);
+  }, [recognizedIncome.totalRecognizedIncome, kpis.totalExpenses]);
 
   const handleExportCsv = () => {
+    const headers = ['Metric', 'Value', 'Window', 'Currency'];
     const rows = [
-      ['Metric', 'Value', 'Window', 'Currency'],
-      ['Settled Revenue', String(kpis.totalRevenue), activeWindow.label, activeOrg?.currency || 'USD'],
-      ['Billed Invoices Total', String(kpis.billedInvoiceTotal), activeWindow.label, activeOrg?.currency || 'USD'],
-      ['Total Sales Orders', String(kpis.totalOrders), activeWindow.label, 'Count'],
-      ['Active Order Volume', String(kpis.activeOrderValue), activeWindow.label, activeOrg?.currency || 'USD'],
-      ['Total CRM Customers', String(kpis.totalCustomers), activeWindow.label, 'Count'],
-      ['Total Leads', String(kpis.totalLeads), activeWindow.label, 'Count'],
-      ['Pipeline Value', String(kpis.pipelineValue), activeWindow.label, activeOrg?.currency || 'USD'],
-      ['Pending Receivables', String(kpis.pendingPaymentsAmount), 'Current', activeOrg?.currency || 'USD'],
-      ['Operating Expenses', String(kpis.totalExpenses), activeWindow.label, activeOrg?.currency || 'USD'],
-      ['Net Margin', String(kpis.netMargin), activeWindow.label, activeOrg?.currency || 'USD'],
-      ['Inventory Valuation (Cost)', String(kpis.inventoryValueCost), 'Current', activeOrg?.currency || 'USD'],
-      ['Active Projects', String(kpis.activeProjectsCount), 'Current', 'Count'],
+      ['Settled Revenue', kpis.totalRevenue, activeWindow.label, activeOrg?.currency || 'USD'],
+      ['Settled Invoice Revenue', kpis.settledInvoiceRevenue, activeWindow.label, activeOrg?.currency || 'USD'],
+      ['Settled Direct Income', kpis.settledDirectIncome, activeWindow.label, activeOrg?.currency || 'USD'],
+      ['Billed Invoices Total', kpis.billedInvoiceTotal, activeWindow.label, activeOrg?.currency || 'USD'],
+      ['Total Sales Orders', kpis.totalOrders, activeWindow.label, 'Count'],
+      ['Active Order Volume', kpis.activeOrderValue, activeWindow.label, activeOrg?.currency || 'USD'],
+      ['Total CRM Customers', kpis.totalCustomers, activeWindow.label, 'Count'],
+      ['Active CRM Customers', kpis.activeCustomerCount, activeWindow.label, 'Count'],
+      ['Total Leads', kpis.totalLeads, activeWindow.label, 'Count'],
+      ['Pipeline Value', kpis.pipelineValue, activeWindow.label, activeOrg?.currency || 'USD'],
+      ['Pending Receivables', kpis.pendingPaymentsAmount, 'Current', activeOrg?.currency || 'USD'],
+      ['Pending Invoices Count', kpis.pendingInvoiceCount, 'Current', 'Count'],
+      ['Overdue Invoices Count', kpis.overdueInvoiceCount, 'Current', 'Count'],
+      ['Operating Expenses', kpis.totalExpenses, activeWindow.label, activeOrg?.currency || 'USD'],
+      ['Net Margin', kpis.netMargin, activeWindow.label, activeOrg?.currency || 'USD'],
+      ['Inventory Valuation (Cost)', kpis.inventoryValueCost, 'Current', activeOrg?.currency || 'USD'],
+      ['Active Projects', kpis.activeProjectsCount, 'Current', 'Count'],
     ];
-    const csvContent = rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
+    const csvContent = buildCsvDocument(headers, rows);
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -247,6 +284,11 @@ export const AnalyticsDashboardView: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
+  const errorViewState = resolveAnalyticsErrorViewState({
+    summaryError: error,
+    hasBundle: Boolean(bundle),
+  });
+
   if (loading && !summaryData && !bundle) {
     return (
       <div className="space-y-6" aria-busy="true" aria-label="Loading Business Analytics">
@@ -255,23 +297,56 @@ export const AnalyticsDashboardView: React.FC = () => {
     );
   }
 
-  if (error && !bundle) {
+  if (errorViewState.showFullPageError) {
     return (
       <ErrorState
         title="Unable to Load Business Analytics"
-        message={error}
+        message={errorViewState.errorMessage || 'Failed to load analytics summary'}
         onRetry={fetchSummary}
       />
     );
   }
 
-  const netProfitValue =
-    dateRange === 'all' && summaryData?.profitLoss?.netProfit !== undefined
-      ? Number(summaryData.profitLoss.netProfit) || kpis.netMargin
-      : kpis.netMargin;
+  const netProfitValue = kpis.netMargin;
 
   return (
     <div className="space-y-6">
+      {/* Workspace Bundle Error Banner (if workspace bundle sync failed) */}
+      {workspaceBundleError && (
+        <AlertBanner
+          tone="error"
+          title="Workspace Bundle Synchronization Error"
+          action={
+            <Button variant="secondary" size="sm" onClick={refreshWorkspace}>
+              Retry Workspace Sync
+            </Button>
+          }
+        >
+          {workspaceBundleError}
+        </AlertBanner>
+      )}
+
+      {/* MEDIUM-3: Analytics Summary API Error Banner (Always visible even when bundle is loaded) */}
+      {errorViewState.showErrorBanner && (
+        <AlertBanner
+          tone="error"
+          title="Analytics Summary API Error"
+          action={
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={fetchSummary}
+              loading={loading}
+              disabled={loading}
+            >
+              Retry
+            </Button>
+          }
+        >
+          {errorViewState.errorMessage}
+        </AlertBanner>
+      )}
+
       {/* Header & Controls */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -311,6 +386,7 @@ export const AnalyticsDashboardView: React.FC = () => {
             size="sm"
             onClick={fetchSummary}
             loading={loading}
+            disabled={loading}
             leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
             aria-label="Refresh analytics summary"
           >
@@ -474,7 +550,7 @@ export const AnalyticsDashboardView: React.FC = () => {
         <Card>
           <CardHeader
             title="Income vs. Operating Expenses"
-            subtitle="Proportional comparison of gross inflows against operating expenditures"
+            subtitle="Proportional comparison of settled revenue & direct income against operating expenditures"
           />
           <div className="pt-4">
             {profitLossData.length > 0 ? (
@@ -521,7 +597,7 @@ export const AnalyticsDashboardView: React.FC = () => {
             ) : (
               <EmptyState
                 title="No Income or Expense Records"
-                description="Record commercial invoices, manual income, or operating expense vouchers to view P&L allocation."
+                description="Record commercial invoices, settled direct income, or operating expense vouchers to view P&L allocation."
               />
             )}
           </div>
@@ -653,7 +729,7 @@ export const AnalyticsDashboardView: React.FC = () => {
         <Card>
           <CardHeader
             title="Inventory Movement & Stock Ledger"
-            subtitle="Stock receipts, order fulfillments, and audit adjustments"
+            subtitle="Stock receipts, order fulfillments, transfers, and audit adjustments"
             icon={<Package className="w-4 h-4" />}
           />
           <div className="pt-4">

@@ -1,37 +1,115 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
+  ArrowUpRight,
   Calendar,
-  CheckCircle2,
   Clock,
   Edit3,
   MessageSquarePlus,
   Plus,
   Search,
-  Sparkles,
   Target,
   UserCheck,
   UserPlus,
-  X,
 } from 'lucide-react';
 import { useWorkspace } from '../../context/WorkspaceContext.tsx';
+import {
+  canConvertLeadToCustomer,
+  classifyFollowUpStatus,
+  computeLeadPipelineMetrics,
+  filterAndSortLeads,
+  getFutureIsoDate,
+  getTodayIsoDate,
+  LEAD_PIPELINE_STAGES,
+  LeadSortKey,
+  parseLeadTimeline,
+  requestCrmCustomerFocus,
+  resolveCrmPermissions,
+  validateLeadForm,
+} from '../../lib/crmModule.ts';
+import { BadgeTone, computePaginationState } from '../../lib/uiComponents.ts';
+import {
+  AlertBanner,
+  Button,
+  Card,
+  ConfirmDialog,
+  Drawer,
+  EmptyState,
+  ErrorState,
+  Input,
+  KpiCard,
+  Modal,
+  Select,
+  SkeletonLoader,
+  StatusBadge,
+  TablePagination,
+  Textarea,
+  ToastNotification,
+} from '../ui/index.ts';
 
-const PIPELINE_STAGES = [
-  { id: 'new', label: 'New Inquiry' },
-  { id: 'qualified', label: 'Qualified' },
-  { id: 'proposal', label: 'Proposal Sent' },
-  { id: 'negotiation', label: 'Negotiation' },
-  { id: 'won', label: 'Won / Converted' },
-  { id: 'lost', label: 'Closed Lost' },
-] as const;
+const PAGE_SIZE = 8;
+
+function getStageTone(stage: string): BadgeTone {
+  if (stage === 'won') return 'success';
+  if (stage === 'lost') return 'error';
+  if (stage === 'negotiation' || stage === 'proposal') return 'info';
+  if (stage === 'qualified') return 'warning';
+  return 'neutral';
+}
+
+function getPriorityTone(priority: string): BadgeTone {
+  if (priority === 'urgent') return 'error';
+  if (priority === 'high') return 'warning';
+  if (priority === 'medium') return 'info';
+  return 'neutral';
+}
+
+function formatStageLabel(stage: string): string {
+  const found = LEAD_PIPELINE_STAGES.find((s) => s.id === stage);
+  return found ? found.label : stage;
+}
 
 export const LeadsModuleView: React.FC = () => {
-  const { bundle, apiRequest, formatCurrency } = useWorkspace();
+  const {
+    bundle,
+    loading,
+    error,
+    refreshWorkspace,
+    effectiveRole,
+    userProfile,
+    apiRequest,
+    formatCurrency,
+    setActiveModule,
+  } = useWorkspace();
+
+  const permissions = useMemo(
+    () =>
+      resolveCrmPermissions(bundle, effectiveRole, {
+        isSuperAdmin: Boolean(userProfile?.isSuperAdmin),
+      }),
+    [bundle, effectiveRole, userProfile?.isSuperAdmin]
+  );
+  const canViewLeads = permissions.leads.canView;
+  const canViewCrm = permissions.crm.canView;
+  const canCreate = permissions.leads.canCreate;
+  const canEdit = permissions.leads.canEdit;
+  const canConvert = canConvertLeadToCustomer(permissions);
+  const orgTimezone = bundle?.organization?.timezone || 'UTC';
+  const orgTodayIso = getTodayIsoDate(Date.now(), orgTimezone);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [stageFilter, setStageFilter] = useState<string>('all');
   const [priorityFilter, setPriorityFilter] = useState<string>('all');
+  const [assigneeFilter, setAssigneeFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<LeadSortKey>('newest');
+  const [currentPage, setCurrentPage] = useState(1);
 
+  const [toast, setToast] = useState<{
+    tone: 'success' | 'error' | 'info' | 'warning';
+    message: string;
+  } | null>(null);
+
+  // Create / Edit Modal
   const [modalOpen, setModalOpen] = useState(false);
   const [editingLead, setEditingLead] = useState<any | null>(null);
   const [formState, setFormState] = useState({
@@ -49,55 +127,69 @@ export const LeadsModuleView: React.FC = () => {
     notes: '',
     activityNote: '',
   });
+  const [formErrors, setFormErrors] = useState<Record<string, string>>({});
+  const [modalError, setModalError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [convertingId, setConvertingId] = useState<number | null>(null);
-  const [feedbackError, setFeedbackError] = useState<string | null>(null);
-  const [feedbackSuccess, setFeedbackSuccess] = useState<string | null>(null);
 
-  // Selected Lead Timeline Drawer
-  const [selectedLead, setSelectedLead] = useState<any | null>(null);
+  // Conversion Confirmation
+  const [convertTarget, setConvertTarget] = useState<any | null>(null);
+  const [convertingId, setConvertingId] = useState<number | null>(null);
+
+  // Lead Timeline Drawer
+  const [selectedLeadId, setSelectedLeadId] = useState<number | null>(null);
   const [newTimelineNote, setNewTimelineNote] = useState('');
+  const [timelineSubmitting, setTimelineSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 4500);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
 
   const allLeads = bundle?.leads || [];
   const employees = bundle?.employees || [];
 
-  const filteredLeads = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return allLeads.filter((l: any) => {
-      if (stageFilter !== 'all' && l.stage !== stageFilter) return false;
-      if (priorityFilter !== 'all' && (l.priority || 'medium') !== priorityFilter) return false;
-      if (!q) return true;
-      return (
-        (l.title || '').toLowerCase().includes(q) ||
-        (l.contactName || '').toLowerCase().includes(q) ||
-        (l.email || '').toLowerCase().includes(q) ||
-        (l.company || '').toLowerCase().includes(q) ||
-        (l.assignedToName || '').toLowerCase().includes(q)
-      );
-    });
-  }, [allLeads, searchQuery, stageFilter, priorityFilter]);
+  const selectedLead = useMemo(
+    () => allLeads.find((l: any) => l.id === selectedLeadId) || null,
+    [allLeads, selectedLeadId]
+  );
 
-  const pipelineStats = useMemo(() => {
-    const totalValue = allLeads.reduce(
-      (sum: number, l: any) => sum + Number(l.estimatedValue || 0),
-      0
-    );
-    const wonLeads = allLeads.filter((l: any) => l.stage === 'won' || Boolean(l.convertedCustomerId));
-    const wonValue = wonLeads.reduce(
-      (sum: number, l: any) => sum + Number(l.estimatedValue || 0),
-      0
-    );
-    const conversionRate =
-      allLeads.length > 0 ? Math.round((wonLeads.length / allLeads.length) * 100) : 0;
+  const pipelineStats = useMemo(
+    () => computeLeadPipelineMetrics(allLeads, Date.now(), orgTimezone),
+    [allLeads, orgTimezone]
+  );
 
-    return {
-      totalCount: allLeads.length,
-      totalValue,
-      wonCount: wonLeads.length,
-      wonValue,
-      conversionRate,
-    };
-  }, [allLeads]);
+  const filteredLeads = useMemo(
+    () =>
+      filterAndSortLeads(allLeads, {
+        stageFilter,
+        priorityFilter,
+        assigneeFilter,
+        searchQuery,
+        sortBy,
+      }),
+    [allLeads, stageFilter, priorityFilter, assigneeFilter, searchQuery, sortBy]
+  );
+
+  const pagination = useMemo(
+    () =>
+      computePaginationState({
+        totalItems: filteredLeads.length,
+        currentPage,
+        pageSize: PAGE_SIZE,
+      }),
+    [filteredLeads.length, currentPage]
+  );
+
+  const paginatedLeads = useMemo(
+    () => filteredLeads.slice(pagination.startIndex, pagination.endIndex),
+    [filteredLeads, pagination.startIndex, pagination.endIndex]
+  );
+
+  const selectedTimelineEntries = useMemo(
+    () => (selectedLead ? parseLeadTimeline(selectedLead.activityTimelineJson) : []),
+    [selectedLead]
+  );
 
   const openCreateLead = () => {
     setEditingLead(null);
@@ -112,11 +204,12 @@ export const LeadsModuleView: React.FC = () => {
       priority: 'high',
       estimatedValue: '18500',
       assignedEmployeeId: employees[0]?.id ? String(employees[0].id) : '',
-      followUpDate: new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10),
+      followUpDate: getFutureIsoDate(3, Date.now(), orgTimezone),
       notes: '',
       activityNote: '',
     });
-    setFeedbackError(null);
+    setFormErrors({});
+    setModalError(null);
     setModalOpen(true);
   };
 
@@ -131,21 +224,29 @@ export const LeadsModuleView: React.FC = () => {
       source: lead.source || 'Inbound Web',
       stage: lead.stage || 'qualified',
       priority: lead.priority || 'medium',
-      estimatedValue: String(lead.estimatedValue || '0'),
+      estimatedValue: String(lead.estimatedValue ?? '0'),
       assignedEmployeeId: lead.assignedEmployeeId ? String(lead.assignedEmployeeId) : '',
       followUpDate: lead.followUpDate || '',
       notes: lead.notes || '',
       activityNote: '',
     });
-    setFeedbackError(null);
+    setFormErrors({});
+    setModalError(null);
     setModalOpen(true);
   };
 
   const handleSaveLead = async (e: React.FormEvent) => {
     e.preventDefault();
+    setModalError(null);
+
+    const validation = validateLeadForm(formState);
+    if (!validation.isValid) {
+      setFormErrors(validation.errors);
+      return;
+    }
+    setFormErrors({});
     setSubmitting(true);
-    setFeedbackError(null);
-    setFeedbackSuccess(null);
+
     try {
       const payload = {
         ...formState,
@@ -154,33 +255,36 @@ export const LeadsModuleView: React.FC = () => {
           : null,
       };
       if (editingLead) {
-        const res = await apiRequest(`/leads/${editingLead.id}`, {
+        await apiRequest(`/leads/${editingLead.id}`, {
           method: 'PUT',
           body: payload,
         });
-        setFeedbackSuccess(`Updated lead "${formState.title}".`);
-        if (selectedLead && selectedLead.id === editingLead.id) {
-          setSelectedLead(res.lead);
-        }
+        setToast({
+          tone: 'success',
+          message: `Updated opportunity "${formState.title.trim()}".`,
+        });
       } else {
         await apiRequest('/leads', {
           method: 'POST',
           body: payload,
         });
-        setFeedbackSuccess(`Created pipeline opportunity "${formState.title}".`);
+        setToast({
+          tone: 'success',
+          message: `Created pipeline opportunity "${formState.title.trim()}".`,
+        });
       }
       setModalOpen(false);
     } catch (err: any) {
-      setFeedbackError(err.message || 'Failed to save lead.');
+      setModalError(err.message || 'Failed to save lead opportunity.');
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleQuickStageUpdate = async (lead: any, nextStage: string) => {
-    setFeedbackError(null);
+    if (!canEdit || lead.stage === nextStage) return;
     try {
-      const res = await apiRequest(`/leads/${lead.id}`, {
+      await apiRequest(`/leads/${lead.id}`, {
         method: 'PUT',
         body: {
           title: lead.title,
@@ -195,34 +299,38 @@ export const LeadsModuleView: React.FC = () => {
           assignedEmployeeId: lead.assignedEmployeeId,
           followUpDate: lead.followUpDate,
           notes: lead.notes,
-          activityNote: `Moved stage from ${lead.stage} to ${nextStage}`,
         },
       });
-      setFeedbackSuccess(`Moved "${lead.title}" to ${nextStage.toUpperCase()}.`);
-      if (selectedLead?.id === lead.id) {
-        setSelectedLead(res.lead);
-      }
+      setToast({
+        tone: 'success',
+        message: `Moved "${lead.title}" to ${formatStageLabel(nextStage)}.`,
+      });
     } catch (err: any) {
-      setFeedbackError(err.message || 'Failed to update lead stage.');
+      setToast({
+        tone: 'error',
+        message: err.message || 'Failed to update lead stage.',
+      });
     }
   };
 
-  const handleConvertLead = async (lead: any) => {
+  const handleConfirmConvertLead = async () => {
+    if (!convertTarget) return;
+    const lead = convertTarget;
     setConvertingId(lead.id);
-    setFeedbackError(null);
-    setFeedbackSuccess(null);
     try {
       const res = await apiRequest(`/leads/${lead.id}/convert`, {
         method: 'POST',
       });
-      setFeedbackSuccess(
-        `Converted "${lead.title}" into Customer "${res.customer?.name}" (#${res.customer?.id}).`
-      );
-      if (selectedLead?.id === lead.id) {
-        setSelectedLead(res.lead);
-      }
+      setToast({
+        tone: 'success',
+        message: `Converted "${lead.title}" into Customer "${res.customer?.name}" (#${res.customer?.id}).`,
+      });
+      setConvertTarget(null);
     } catch (err: any) {
-      setFeedbackError(err.message || 'Failed to convert lead.');
+      setToast({
+        tone: 'error',
+        message: err.message || 'Failed to convert lead to customer.',
+      });
     } finally {
       setConvertingId(null);
     }
@@ -230,10 +338,10 @@ export const LeadsModuleView: React.FC = () => {
 
   const handleAddTimelineActivity = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedLead || !newTimelineNote.trim()) return;
-    setSubmitting(true);
+    if (!selectedLead || !canEdit || !newTimelineNote.trim()) return;
+    setTimelineSubmitting(true);
     try {
-      const res = await apiRequest(`/leads/${selectedLead.id}`, {
+      await apiRequest(`/leads/${selectedLead.id}`, {
         method: 'PUT',
         body: {
           title: selectedLead.title,
@@ -251,615 +359,993 @@ export const LeadsModuleView: React.FC = () => {
           activityNote: newTimelineNote.trim(),
         },
       });
-      setSelectedLead(res.lead);
       setNewTimelineNote('');
-      setFeedbackSuccess('Logged activity to lead timeline.');
+      setToast({
+        tone: 'success',
+        message: 'Logged activity note to lead timeline.',
+      });
     } catch (err: any) {
-      setFeedbackError(err.message || 'Failed to add timeline note.');
+      setToast({
+        tone: 'error',
+        message: err.message || 'Failed to log timeline note.',
+      });
     } finally {
-      setSubmitting(false);
+      setTimelineSubmitting(false);
     }
   };
 
-  const parseTimeline = (lead: any) => {
-    try {
-      return JSON.parse(lead?.activityTimelineJson || '[]');
-    } catch {
-      return [];
-    }
+  const navigateToConvertedCustomer = (customerId: number) => {
+    requestCrmCustomerFocus(customerId);
+    setSelectedLeadId(null);
+    setActiveModule('crm');
   };
+
+  const resetFilters = () => {
+    setSearchQuery('');
+    setStageFilter('all');
+    setPriorityFilter('all');
+    setAssigneeFilter('all');
+    setCurrentPage(1);
+  };
+
+  if (loading && !bundle) {
+    return (
+      <div className="space-y-6" aria-busy="true" aria-label="Loading Lead Pipeline">
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <div
+              key={i}
+              className="h-28 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 animate-pulse"
+            >
+              <div className="h-3 w-24 bg-slate-200 dark:bg-slate-800 rounded mb-4" />
+              <div className="h-6 w-28 bg-slate-200 dark:bg-slate-800 rounded" />
+            </div>
+          ))}
+        </div>
+        <SkeletonLoader rows={5} />
+      </div>
+    );
+  }
+
+  if (error && !bundle) {
+    return (
+      <ErrorState
+        title="Unable to load Lead Pipeline"
+        message={error}
+        onRetry={() => refreshWorkspace()}
+      />
+    );
+  }
+
+  if (bundle && !canViewLeads) {
+    return (
+      <ErrorState
+        title="Lead Pipeline Access Restricted"
+        message={`Your active role (${effectiveRole.toUpperCase()}) does not have permission to view Lead Pipeline.`}
+      />
+    );
+  }
+
+  const hasActiveFilters =
+    Boolean(searchQuery.trim()) ||
+    stageFilter !== 'all' ||
+    priorityFilter !== 'all' ||
+    assigneeFilter !== 'all';
 
   return (
     <div className="space-y-6">
+      {toast && (
+        <ToastNotification
+          tone={toast.tone}
+          message={toast.message}
+          onClose={() => setToast(null)}
+        />
+      )}
+
       {/* Header */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 border-b border-slate-200 dark:border-slate-800/80 pb-5">
-        <div>
-          <div className="flex items-center gap-2 text-xs font-mono uppercase tracking-widest text-indigo-600 dark:text-indigo-400 mb-1">
-            <span>Module 04 · Lead &amp; Pipeline Velocity</span>
-            <span>·</span>
-            <span>Automated CRM Conversion Engine</span>
-          </div>
-          <h1 className="text-2xl font-semibold text-slate-900 dark:text-white tracking-tight">
-            Lead Pipeline &amp; Qualification Matrix
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-5">
+        <div className="min-w-0">
+          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+            Lead Pipeline
           </h1>
-          <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-            Capture inbound deals, assign owners, track follow-up dates, and atomically convert qualified leads into CRM customers.
+          <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-1 max-w-2xl">
+            Track inbound deals, assign sales owners, manage follow-up schedules, and convert won opportunities into CRM customer accounts.
           </p>
         </div>
 
-        <button
-          onClick={openCreateLead}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors shadow-sm cursor-pointer self-start lg:self-auto"
-        >
-          <Plus className="w-4 h-4" />
-          Capture New Lead
-        </button>
-      </div>
-
-      {feedbackError && (
-        <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-600 dark:text-rose-300 flex items-center justify-between">
-          <span>{feedbackError}</span>
-          <button onClick={() => setFeedbackError(null)}>
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
-
-      {feedbackSuccess && (
-        <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-700 dark:text-emerald-300 flex items-center justify-between">
-          <span className="flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4" />
-            {feedbackSuccess}
-          </span>
-          <button onClick={() => setFeedbackSuccess(null)}>
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
-
-      {/* Pipeline Conversion Reporting Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/70 p-4">
-          <div className="text-xs text-slate-500">Total Pipeline Opportunities</div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
-            {pipelineStats.totalCount}
-          </div>
-          <div className="text-[11px] font-mono text-slate-500 mt-1">
-            Across {PIPELINE_STAGES.length} configurable stages
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/70 p-4">
-          <div className="text-xs text-slate-500">Gross Pipeline Value</div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-indigo-600 dark:text-indigo-400 mt-1">
-            {formatCurrency(pipelineStats.totalValue)}
-          </div>
-          <div className="text-[11px] font-mono text-slate-500 mt-1">
-            Estimated deal value in active funnel
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/70 p-4">
-          <div className="text-xs text-slate-500">Won &amp; Converted Value</div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-emerald-600 dark:text-emerald-400 mt-1">
-            {formatCurrency(pipelineStats.wonValue)}
-          </div>
-          <div className="text-[11px] font-mono text-slate-500 mt-1">
-            {pipelineStats.wonCount} deals converted to CRM customers
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/70 p-4">
-          <div className="text-xs text-slate-500">Lead-to-Customer Conversion Rate</div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white mt-1">
-            {pipelineStats.conversionRate}%
-          </div>
-          <div className="text-[11px] font-mono text-slate-500 mt-1">
-            Real-time conversion efficiency
-          </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {canViewCrm && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setActiveModule('crm')}
+              rightIcon={<ArrowUpRight className="w-3.5 h-3.5" />}
+              className="whitespace-nowrap shrink-0"
+            >
+              CRM &amp; Customers
+            </Button>
+          )}
+          {canCreate && (
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={openCreateLead}
+              leftIcon={<Plus className="w-4 h-4" />}
+              className="whitespace-nowrap shrink-0"
+            >
+              Capture Lead
+            </Button>
+          )}
         </div>
       </div>
 
-      {/* Stage Filter & Search */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/70 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            onClick={() => setStageFilter('all')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
-              stageFilter === 'all'
-                ? 'bg-indigo-600 text-white'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-            }`}
+      {!canCreate && !canEdit && (
+        <AlertBanner tone="info" title="Read-only pipeline view">
+          Your active role ({effectiveRole.toUpperCase()}) can view opportunities and activity timelines, but creating or modifying leads is restricted.
+        </AlertBanner>
+      )}
+
+      {/* Pipeline KPI Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+        <KpiCard
+          label="Open Pipeline Opportunities"
+          value={pipelineStats.openCount}
+          subtext={`${pipelineStats.totalCount} total · ${pipelineStats.lostCount} closed lost`}
+          icon={<Target className="w-4 h-4 text-violet-600 dark:text-violet-400" />}
+        />
+
+        <KpiCard
+          label="Open Pipeline Value"
+          value={formatCurrency(pipelineStats.openPipelineValue)}
+          subtext={`Gross funnel: ${formatCurrency(pipelineStats.totalPipelineValue)}`}
+          icon={<ArrowUpRight className="w-4 h-4 text-violet-600 dark:text-violet-400" />}
+        />
+
+        <KpiCard
+          label="Won & Converted Value"
+          value={formatCurrency(pipelineStats.wonValue)}
+          subtext={`${pipelineStats.wonCount} deal${pipelineStats.wonCount === 1 ? '' : 's'} won`}
+          icon={<UserCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />}
+        />
+
+        <KpiCard
+          label="Conversion Rate"
+          value={`${pipelineStats.conversionRate}%`}
+          subtext={
+            pipelineStats.overdueFollowUpsCount > 0
+              ? `${pipelineStats.overdueFollowUpsCount} overdue follow-up${pipelineStats.overdueFollowUpsCount === 1 ? '' : 's'}`
+              : 'No overdue follow-ups'
+          }
+          badge={
+            pipelineStats.overdueFollowUpsCount > 0 ? (
+              <StatusBadge tone="warning">
+                {pipelineStats.overdueFollowUpsCount} overdue
+              </StatusBadge>
+            ) : undefined
+          }
+          icon={<Calendar className="w-4 h-4 text-slate-500 dark:text-slate-400" />}
+        />
+      </div>
+
+      {/* Stage Filter, Search & Sort Container */}
+      <Card padded={false} className="overflow-hidden">
+        <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3">
+          {/* Stage Filter Strip */}
+          <div
+            className="flex items-center gap-1.5 overflow-x-auto pb-1"
+            role="group"
+            aria-label="Filter leads by pipeline stage"
           >
-            All Stages ({allLeads.length})
-          </button>
-          {PIPELINE_STAGES.map((st) => {
-            const count = allLeads.filter((l: any) => l.stage === st.id).length;
-            return (
-              <button
-                key={st.id}
-                onClick={() => setStageFilter(st.id)}
-                className={`px-2.5 py-1.5 rounded-lg text-xs font-mono cursor-pointer ${
-                  stageFilter === st.id
-                    ? 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900'
-                    : 'bg-slate-100/70 dark:bg-slate-800/60 text-slate-600 dark:text-slate-400'
-                }`}
+            <Button
+              variant={stageFilter === 'all' ? 'primary' : 'secondary'}
+              size="sm"
+              onClick={() => {
+                setStageFilter('all');
+                setCurrentPage(1);
+              }}
+              className="whitespace-nowrap shrink-0"
+            >
+              All ({allLeads.length})
+            </Button>
+            {LEAD_PIPELINE_STAGES.map((st) => {
+              const count = pipelineStats.stageCounts[st.id] || 0;
+              const isSelected = stageFilter === st.id;
+              return (
+                <Button
+                  key={st.id}
+                  variant={isSelected ? 'primary' : 'outline'}
+                  size="sm"
+                  onClick={() => {
+                    setStageFilter(st.id);
+                    setCurrentPage(1);
+                  }}
+                  className="whitespace-nowrap shrink-0"
+                >
+                  {st.label} ({count})
+                </Button>
+              );
+            })}
+          </div>
+
+          {/* Search & Secondary Filters */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="relative flex-1 sm:max-w-xs">
+              <Search
+                className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                aria-label="Search leads by title, contact, email, company, or assignee"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setCurrentPage(1);
+                }}
+                placeholder="Search title, contact, company, owner..."
+                className="nx-input min-h-[44px] sm:min-h-[38px] w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-violet-500"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Select
+                aria-label="Filter by priority"
+                value={priorityFilter}
+                onChange={(e) => {
+                  setPriorityFilter(e.target.value);
+                  setCurrentPage(1);
+                }}
+                containerClassName="!w-auto"
+                className="!min-h-[44px] sm:!min-h-[38px] !py-1.5 !text-xs !w-auto"
               >
-                {st.label} ({count})
-              </button>
-            );
-          })}
-        </div>
+                <option value="all">All Priorities</option>
+                <option value="urgent">Urgent</option>
+                <option value="high">High</option>
+                <option value="medium">Medium</option>
+                <option value="low">Low</option>
+              </Select>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <select
-            value={priorityFilter}
-            onChange={(e) => setPriorityFilter(e.target.value)}
-            className="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200"
-          >
-            <option value="all">All Priorities</option>
-            <option value="urgent">Urgent</option>
-            <option value="high">High</option>
-            <option value="medium">Medium</option>
-            <option value="low">Low</option>
-          </select>
+              <Select
+                aria-label="Filter by assigned owner"
+                value={assigneeFilter}
+                onChange={(e) => {
+                  setAssigneeFilter(e.target.value);
+                  setCurrentPage(1);
+                }}
+                containerClassName="!w-auto"
+                className="!min-h-[44px] sm:!min-h-[38px] !py-1.5 !text-xs !w-auto"
+              >
+                <option value="all">All Owners</option>
+                <option value="unassigned">Unassigned</option>
+                {employees.map((emp: any) => (
+                  <option key={emp.id} value={String(emp.id)}>
+                    {emp.fullName}
+                  </option>
+                ))}
+              </Select>
 
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search deal title, contact, assignee..."
-              className="pl-8 pr-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white w-60"
-            />
+              <Select
+                aria-label="Sort leads"
+                value={sortBy}
+                onChange={(e) => {
+                  setSortBy(e.target.value as LeadSortKey);
+                  setCurrentPage(1);
+                }}
+                containerClassName="!w-auto"
+                className="!min-h-[44px] sm:!min-h-[38px] !py-1.5 !text-xs !w-auto"
+              >
+                <option value="newest">Sort: Newest First</option>
+                <option value="value_desc">Sort: Highest Value</option>
+                <option value="priority">Sort: Priority</option>
+                <option value="follow_up">Sort: Follow-Up Date</option>
+              </Select>
+            </div>
           </div>
         </div>
-      </div>
 
-      {/* Lead Table */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800/80 bg-white dark:bg-slate-900/70 overflow-hidden">
+        {/* Empty State or Records */}
         {filteredLeads.length === 0 ? (
-          <div className="p-12 text-center">
-            <Target className="w-8 h-8 text-indigo-500 mx-auto mb-3 opacity-80" />
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-              No Leads Found in Selected Stage
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto mt-1">
-              Create a new lead to assign sales representatives, schedule follow-ups, and convert won deals into CRM accounts.
-            </p>
-          </div>
+          <EmptyState
+            className="border-0 rounded-none"
+            icon={<Target className="w-5 h-5" />}
+            title={
+              hasActiveFilters
+                ? 'No leads match your current filters'
+                : 'No leads in your pipeline yet'
+            }
+            description={
+              hasActiveFilters
+                ? 'Clear or adjust your stage, priority, owner, or search filters to view matching deals.'
+                : 'Capture your first sales opportunity to assign owners, track follow-ups, and convert qualified deals into CRM customers.'
+            }
+            action={
+              hasActiveFilters ? (
+                <Button variant="secondary" size="sm" onClick={resetFilters}>
+                  Reset Filters
+                </Button>
+              ) : canCreate ? (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={openCreateLead}
+                  leftIcon={<Plus className="w-3.5 h-3.5" />}
+                >
+                  Capture First Lead
+                </Button>
+              ) : undefined
+            }
+          />
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 text-[11px] font-mono uppercase tracking-wider text-slate-500">
-                  <th className="py-3 px-4">Deal &amp; Contact</th>
-                  <th className="py-3 px-4">Source &amp; Priority</th>
-                  <th className="py-3 px-4">Pipeline Stage</th>
-                  <th className="py-3 px-4">Assigned To &amp; Follow-Up</th>
-                  <th className="py-3 px-4 text-right">Est. Value</th>
-                  <th className="py-3 px-4 text-right">Workflow Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200/70 dark:divide-slate-800/70 text-xs">
-                {filteredLeads.map((l: any) => (
-                  <tr
-                    key={l.id}
-                    className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
-                  >
-                    <td className="py-3.5 px-4">
-                      <div className="font-semibold text-slate-900 dark:text-white">{l.title}</div>
-                      <div className="text-slate-500 text-[11px] mt-0.5">
-                        {l.contactName} {l.company ? `· ${l.company}` : ''} ·{' '}
-                        <span className="font-mono">{l.email}</span>
-                      </div>
-                    </td>
-                    <td className="py-3.5 px-4">
-                      <div className="text-slate-700 dark:text-slate-300">{l.source}</div>
-                      <span
-                        className={`inline-block mt-0.5 text-[10px] font-mono uppercase px-1.5 py-0.5 rounded ${
-                          l.priority === 'urgent' || l.priority === 'high'
-                            ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400'
-                        }`}
+          <>
+            {/* Desktop Table View */}
+            <div className="hidden md:block overflow-x-auto w-full">
+              <table className="w-full text-left border-collapse">
+                <caption className="sr-only">Lead pipeline opportunities table</caption>
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    <th scope="col" className="py-3 px-4">
+                      Deal &amp; Contact
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      Source &amp; Priority
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      Stage
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      Owner &amp; Follow-Up
+                    </th>
+                    <th scope="col" className="py-3 px-4 text-right">
+                      Est. Value
+                    </th>
+                    <th scope="col" className="py-3 px-4 text-right">
+                      Actions
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+                  {paginatedLeads.map((l: any) => {
+                    const followUpState = classifyFollowUpStatus(l.followUpDate, orgTodayIso);
+                    const priority = String(l.priority || 'medium');
+                    return (
+                      <tr
+                        key={l.id}
+                        className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
                       >
-                        {l.priority || 'medium'} priority
-                      </span>
-                    </td>
-                    <td className="py-3.5 px-4">
-                      <select
+                        <td className="py-3.5 px-4">
+                          <div className="font-semibold text-slate-900 dark:text-white">
+                            {l.title}
+                          </div>
+                          <div className="text-slate-500 dark:text-slate-400 text-[11px] mt-0.5">
+                            {l.contactName}
+                            {l.company ? ` · ${l.company}` : ''} ·{' '}
+                            <span className="font-mono">{l.email}</span>
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="text-slate-700 dark:text-slate-300 mb-1">
+                            {l.source || 'Inbound Web'}
+                          </div>
+                          <StatusBadge tone={getPriorityTone(priority)}>
+                            {priority} priority
+                          </StatusBadge>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          {canEdit ? (
+                            <select
+                              aria-label={`Pipeline stage for ${l.title}`}
+                              value={l.stage}
+                              onChange={(e) => handleQuickStageUpdate(l, e.target.value)}
+                              className="nx-select min-h-[36px] rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1 text-xs font-medium text-slate-800 dark:text-slate-200 cursor-pointer"
+                            >
+                              {LEAD_PIPELINE_STAGES.map((st) => (
+                                <option key={st.id} value={st.id}>
+                                  {st.label}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <StatusBadge tone={getStageTone(l.stage)}>
+                              {formatStageLabel(l.stage)}
+                            </StatusBadge>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="text-slate-800 dark:text-slate-200 font-medium">
+                            {l.assignedToName || 'Unassigned'}
+                          </div>
+                          <div
+                            className={`text-[11px] font-mono tabular-nums flex items-center gap-1.5 mt-0.5 ${
+                              followUpState === 'overdue' && l.stage !== 'won' && l.stage !== 'lost'
+                                ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            <Calendar className="w-3 h-3 shrink-0" aria-hidden="true" />
+                            <span>{l.followUpDate || 'No follow-up'}</span>
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
+                          {formatCurrency(l.estimatedValue || 0)}
+                        </td>
+                        <td className="py-3.5 px-4 text-right">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setSelectedLeadId(l.id)}
+                              leftIcon={<Clock className="w-3.5 h-3.5" />}
+                              aria-label={`Open timeline for ${l.title}`}
+                            >
+                              Timeline
+                            </Button>
+
+                            {canEdit && (
+                              <Button
+                                variant="icon"
+                                size="sm"
+                                onClick={() => openEditLead(l)}
+                                aria-label={`Edit ${l.title}`}
+                                title={`Edit ${l.title}`}
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </Button>
+                            )}
+
+                            {l.convertedCustomerId ? (
+                              canViewCrm ? (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() =>
+                                    navigateToConvertedCustomer(Number(l.convertedCustomerId))
+                                  }
+                                  leftIcon={
+                                    <UserCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                                  }
+                                  aria-label={`Open Customer #${l.convertedCustomerId} in CRM`}
+                                >
+                                  Customer #{l.convertedCustomerId}
+                                </Button>
+                              ) : (
+                                <StatusBadge tone="success">
+                                  Customer #{l.convertedCustomerId}
+                                </StatusBadge>
+                              )
+                            ) : (
+                              canConvert && (
+                                <Button
+                                  variant="primary"
+                                  size="sm"
+                                  loading={convertingId === l.id}
+                                  onClick={() => setConvertTarget(l)}
+                                  leftIcon={<UserPlus className="w-3.5 h-3.5" />}
+                                >
+                                  Convert
+                                </Button>
+                              )
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile Cards View (320px - 767px) */}
+            <div className="md:hidden divide-y divide-slate-200 dark:divide-slate-800">
+              {paginatedLeads.map((l: any) => {
+                const priority = String(l.priority || 'medium');
+                const followUpState = classifyFollowUpStatus(l.followUpDate, orgTodayIso);
+                return (
+                  <div key={l.id} className="p-4 space-y-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                          {l.title}
+                        </div>
+                        <div className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                          {l.contactName}
+                          {l.company ? ` · ${l.company}` : ''}
+                        </div>
+                      </div>
+                      <StatusBadge tone={getPriorityTone(priority)}>
+                        {priority}
+                      </StatusBadge>
+                    </div>
+
+                    <div className="text-xs font-mono text-slate-600 dark:text-slate-300 break-all">
+                      {l.email}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <div>
+                        <div className="text-[11px] text-slate-400">Est. Value</div>
+                        <div className="font-mono tabular-nums font-semibold text-slate-900 dark:text-white mt-0.5">
+                          {formatCurrency(l.estimatedValue || 0)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-400">Owner / Follow-Up</div>
+                        <div className="text-slate-700 dark:text-slate-300 truncate mt-0.5">
+                          {l.assignedToName || 'Unassigned'}
+                        </div>
+                        <div
+                          className={`font-mono tabular-nums text-[11px] ${
+                            followUpState === 'overdue' && l.stage !== 'won' && l.stage !== 'lost'
+                              ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {l.followUpDate || 'No follow-up'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {canEdit ? (
+                      <Select
+                        aria-label={`Pipeline stage for ${l.title}`}
                         value={l.stage}
                         onChange={(e) => handleQuickStageUpdate(l, e.target.value)}
-                        className="rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 text-xs font-mono uppercase text-slate-800 dark:text-slate-200"
                       >
-                        {PIPELINE_STAGES.map((st) => (
+                        {LEAD_PIPELINE_STAGES.map((st) => (
                           <option key={st.id} value={st.id}>
-                            {st.label}
+                            Stage: {st.label}
                           </option>
                         ))}
-                      </select>
-                    </td>
-                    <td className="py-3.5 px-4">
-                      <div className="text-slate-800 dark:text-slate-200 font-medium">
-                        {l.assignedToName || 'Unassigned'}
+                      </Select>
+                    ) : (
+                      <div>
+                        <StatusBadge tone={getStageTone(l.stage)}>
+                          {formatStageLabel(l.stage)}
+                        </StatusBadge>
                       </div>
-                      <div className="text-[11px] font-mono text-slate-500 flex items-center gap-1 mt-0.5">
-                        <Calendar className="w-3 h-3 text-indigo-500" />
-                        <span>{l.followUpDate || 'No follow-up'}</span>
-                      </div>
-                    </td>
-                    <td className="py-3.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
-                      {formatCurrency(l.estimatedValue || 0)}
-                    </td>
-                    <td className="py-3.5 px-4 text-right">
-                      <div className="inline-flex items-center gap-1.5">
-                        <button
-                          onClick={() => setSelectedLead(l)}
-                          className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 text-[11px] cursor-pointer"
-                        >
-                          <Clock className="w-3 h-3" />
-                          Timeline
-                        </button>
-                        <button
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setSelectedLeadId(l.id)}
+                        leftIcon={<Clock className="w-3.5 h-3.5" />}
+                        className="flex-1"
+                      >
+                        Timeline
+                      </Button>
+
+                      {canEdit && (
+                        <Button
+                          variant="icon"
+                          size="sm"
                           onClick={() => openEditLead(l)}
-                          className="p-1.5 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
+                          aria-label={`Edit ${l.title}`}
                         >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
-                        {l.convertedCustomerId ? (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 font-mono text-[11px]">
-                            <UserCheck className="w-3 h-3" />
-                            Customer #{l.convertedCustomerId}
-                          </span>
-                        ) : (
-                          <button
-                            disabled={convertingId === l.id}
-                            onClick={() => handleConvertLead(l)}
-                            className="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer"
+                          <Edit3 className="w-4 h-4" />
+                        </Button>
+                      )}
+
+                      {l.convertedCustomerId ? (
+                        canViewCrm ? (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() =>
+                              navigateToConvertedCustomer(Number(l.convertedCustomerId))
+                            }
+                            leftIcon={
+                              <UserCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                            }
+                            className="flex-1"
                           >
-                            <UserPlus className="w-3 h-3" />
-                            {convertingId === l.id ? 'Converting...' : 'Convert to Customer'}
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                            Customer #{l.convertedCustomerId}
+                          </Button>
+                        ) : (
+                          <StatusBadge tone="success">
+                            Customer #{l.convertedCustomerId}
+                          </StatusBadge>
+                        )
+                      ) : (
+                        canConvert && (
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            loading={convertingId === l.id}
+                            onClick={() => setConvertTarget(l)}
+                            leftIcon={<UserPlus className="w-3.5 h-3.5" />}
+                            className="flex-1"
+                          >
+                            Convert
+                          </Button>
+                        )
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
         )}
-      </div>
+
+        <TablePagination
+          totalItems={filteredLeads.length}
+          currentPage={pagination.currentPage}
+          pageSize={PAGE_SIZE}
+          onPageChange={setCurrentPage}
+        />
+      </Card>
 
       {/* Create / Edit Lead Modal */}
-      {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4">
-          <div className="w-full max-w-2xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-4 mb-5">
-              <div>
-                <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                  {editingLead ? `Edit Lead — ${editingLead.title}` : 'Capture New Sales Opportunity'}
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Assign to an active workspace employee and set estimated value &amp; follow-up date.
-                </p>
-              </div>
-              <button onClick={() => setModalOpen(false)} className="text-slate-400">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+      <Modal
+        isOpen={modalOpen}
+        onClose={() => !submitting && setModalOpen(false)}
+        title={editingLead ? `Edit Lead — ${editingLead.title}` : 'Capture Sales Opportunity'}
+        subtitle="Assign an owner, set estimated deal value, and schedule follow-up reminders."
+        icon={<Target className="w-4 h-4" />}
+        size="xl"
+      >
+        <form onSubmit={handleSaveLead} className="space-y-4" noValidate>
+          {modalError && (
+            <AlertBanner tone="error" onDismiss={() => setModalError(null)}>
+              {modalError}
+            </AlertBanner>
+          )}
 
-            <form onSubmit={handleSaveLead} className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Opportunity / Deal Title *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={formState.title}
-                    onChange={(e) => setFormState({ ...formState, title: e.target.value })}
-                    placeholder="e.g., Q4 Multi-Branch POS Rollout"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Contact Person *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={formState.contactName}
-                    onChange={(e) => setFormState({ ...formState, contactName: e.target.value })}
-                    placeholder="e.g., Rohan Deshmukh"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Contact Email *
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    value={formState.email}
-                    onChange={(e) => setFormState({ ...formState, email: e.target.value })}
-                    placeholder="rohan@enterprise.co"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Phone Number
-                  </label>
-                  <input
-                    type="text"
-                    value={formState.phone}
-                    onChange={(e) => setFormState({ ...formState, phone: e.target.value })}
-                    placeholder="+91 98200 11223"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Company Name
-                  </label>
-                  <input
-                    type="text"
-                    value={formState.company}
-                    onChange={(e) => setFormState({ ...formState, company: e.target.value })}
-                    placeholder="Deshmukh Retail Group"
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Lead Source
-                  </label>
-                  <input
-                    type="text"
-                    value={formState.source}
-                    onChange={(e) => setFormState({ ...formState, source: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Pipeline Stage
-                  </label>
-                  <select
-                    value={formState.stage}
-                    onChange={(e) => setFormState({ ...formState, stage: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white"
-                  >
-                    {PIPELINE_STAGES.map((st) => (
-                      <option key={st.id} value={st.id}>
-                        {st.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Priority
-                  </label>
-                  <select
-                    value={formState.priority}
-                    onChange={(e) => setFormState({ ...formState, priority: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white"
-                  >
-                    <option value="low">Low</option>
-                    <option value="medium">Medium</option>
-                    <option value="high">High</option>
-                    <option value="urgent">Urgent</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Est. Value
-                  </label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={formState.estimatedValue}
-                    onChange={(e) => setFormState({ ...formState, estimatedValue: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono text-slate-900 dark:text-white"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Assign to Workspace Employee
-                  </label>
-                  <select
-                    value={formState.assignedEmployeeId}
-                    onChange={(e) =>
-                      setFormState({ ...formState, assignedEmployeeId: e.target.value })
-                    }
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white"
-                  >
-                    <option value="">Unassigned</option>
-                    {employees.map((emp: any) => (
-                      <option key={emp.id} value={emp.id}>
-                        {emp.fullName} ({emp.designation})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Follow-Up Reminder Date
-                  </label>
-                  <input
-                    type="date"
-                    value={formState.followUpDate}
-                    onChange={(e) => setFormState({ ...formState, followUpDate: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono text-slate-900 dark:text-white"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Qualification Notes
-                </label>
-                <textarea
-                  rows={2}
-                  value={formState.notes}
-                  onChange={(e) => setFormState({ ...formState, notes: e.target.value })}
-                  placeholder="Budget confirmed, decision timeline, technical requirements..."
-                  className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-slate-900 dark:text-white"
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setModalOpen(false)}
-                  className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white cursor-pointer"
-                >
-                  {submitting ? 'Saving...' : editingLead ? 'Save Lead' : 'Create Lead'}
-                </button>
-              </div>
-            </form>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <Input
+              label="Opportunity / Deal Title"
+              required
+              autoFocus
+              value={formState.title}
+              onChange={(e) => {
+                setFormState({ ...formState, title: e.target.value });
+                if (formErrors.title) setFormErrors({ ...formErrors, title: '' });
+              }}
+              error={formErrors.title}
+              placeholder="e.g., Q4 Multi-Branch POS Rollout"
+            />
+            <Input
+              label="Contact Person"
+              required
+              value={formState.contactName}
+              onChange={(e) => {
+                setFormState({ ...formState, contactName: e.target.value });
+                if (formErrors.contactName) {
+                  setFormErrors({ ...formErrors, contactName: '' });
+                }
+              }}
+              error={formErrors.contactName}
+              placeholder="e.g., Rohan Deshmukh"
+            />
           </div>
-        </div>
-      )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <Input
+              label="Contact Email"
+              type="email"
+              required
+              value={formState.email}
+              onChange={(e) => {
+                setFormState({ ...formState, email: e.target.value });
+                if (formErrors.email) setFormErrors({ ...formErrors, email: '' });
+              }}
+              error={formErrors.email}
+              placeholder="rohan@enterprise.co"
+            />
+            <Input
+              label="Phone Number"
+              type="tel"
+              value={formState.phone}
+              onChange={(e) => setFormState({ ...formState, phone: e.target.value })}
+              placeholder="+91 98200 11223"
+            />
+            <Input
+              label="Company Name"
+              value={formState.company}
+              onChange={(e) => setFormState({ ...formState, company: e.target.value })}
+              placeholder="Deshmukh Retail Group"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+            <Input
+              label="Lead Source"
+              value={formState.source}
+              onChange={(e) => setFormState({ ...formState, source: e.target.value })}
+              placeholder="Inbound Web"
+            />
+            <Select
+              label="Pipeline Stage"
+              value={formState.stage}
+              onChange={(e) => setFormState({ ...formState, stage: e.target.value })}
+            >
+              {LEAD_PIPELINE_STAGES.map((st) => (
+                <option key={st.id} value={st.id}>
+                  {st.label}
+                </option>
+              ))}
+            </Select>
+            <Select
+              label="Priority"
+              value={formState.priority}
+              onChange={(e) => setFormState({ ...formState, priority: e.target.value })}
+            >
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="urgent">Urgent</option>
+            </Select>
+            <Input
+              label="Est. Value"
+              type="number"
+              min="0"
+              step="0.01"
+              mono
+              value={formState.estimatedValue}
+              onChange={(e) => {
+                setFormState({ ...formState, estimatedValue: e.target.value });
+                if (formErrors.estimatedValue) {
+                  setFormErrors({ ...formErrors, estimatedValue: '' });
+                }
+              }}
+              error={formErrors.estimatedValue}
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <Select
+              label="Assigned Owner"
+              value={formState.assignedEmployeeId}
+              onChange={(e) =>
+                setFormState({ ...formState, assignedEmployeeId: e.target.value })
+              }
+            >
+              <option value="">Unassigned</option>
+              {employees.map((emp: any) => (
+                <option key={emp.id} value={emp.id}>
+                  {emp.fullName} ({emp.designation})
+                </option>
+              ))}
+            </Select>
+            <Input
+              label="Follow-Up Reminder Date"
+              type="date"
+              mono
+              value={formState.followUpDate}
+              onChange={(e) => {
+                setFormState({ ...formState, followUpDate: e.target.value });
+                if (formErrors.followUpDate) {
+                  setFormErrors({ ...formErrors, followUpDate: '' });
+                }
+              }}
+              error={formErrors.followUpDate}
+            />
+          </div>
+
+          <Textarea
+            label="Qualification Notes"
+            rows={3}
+            value={formState.notes}
+            onChange={(e) => setFormState({ ...formState, notes: e.target.value })}
+            placeholder="Budget confirmed, decision timeline, technical requirements..."
+          />
+
+          <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setModalOpen(false)}
+              disabled={submitting}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" size="sm" loading={submitting}>
+              {editingLead ? 'Save Changes' : 'Create Lead'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Lead-to-Customer Conversion Confirmation */}
+      <ConfirmDialog
+        isOpen={Boolean(convertTarget)}
+        onClose={() => !convertingId && setConvertTarget(null)}
+        onConfirm={handleConfirmConvertLead}
+        loading={Boolean(convertingId)}
+        title={`Convert "${convertTarget?.title || 'lead'}" to CRM customer?`}
+        description={
+          convertTarget
+            ? `This will create or link a CRM customer account for ${convertTarget.contactName} (${convertTarget.email}) with an initial lifetime value of ${formatCurrency(convertTarget.estimatedValue || 0)} and mark this lead as Won / Converted.`
+            : ''
+        }
+        confirmLabel="Convert to Customer"
+      />
 
       {/* Lead Timeline & Conversion Drawer */}
-      {selectedLead && (
-        <div className="fixed inset-0 z-50 flex items-center justify-end bg-slate-950/70 backdrop-blur-sm">
-          <div className="w-full max-w-xl h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 p-6 overflow-y-auto space-y-6">
-            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-4">
-              <div>
-                <span className="text-[11px] font-mono uppercase tracking-widest text-indigo-500">
-                  Lead Activity Timeline &amp; Conversion
-                </span>
-                <h2 className="text-lg font-semibold text-slate-900 dark:text-white mt-0.5">
-                  {selectedLead.title}
-                </h2>
-              </div>
-              <button
-                onClick={() => setSelectedLead(null)}
-                className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 text-slate-500"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/50 space-y-2 text-xs">
-              <div className="flex justify-between">
-                <span className="text-slate-500">Contact:</span>
-                <span className="font-semibold text-slate-900 dark:text-white">
+      <Drawer
+        isOpen={Boolean(selectedLead)}
+        onClose={() => setSelectedLeadId(null)}
+        ariaLabel="Lead Activity Timeline"
+        closeLabel="Close lead timeline"
+        eyebrow="Opportunity Timeline & Details"
+        title={selectedLead?.title || ''}
+        size="lg"
+        badge={
+          selectedLead ? (
+            <StatusBadge tone={getStageTone(selectedLead.stage)}>
+              {formatStageLabel(selectedLead.stage)}
+            </StatusBadge>
+          ) : undefined
+        }
+        headerActions={
+          canEdit && selectedLead ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => openEditLead(selectedLead)}
+              leftIcon={<Edit3 className="w-3.5 h-3.5" />}
+            >
+              Edit
+            </Button>
+          ) : undefined
+        }
+      >
+        {selectedLead && (
+          <>
+            <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">Contact</span>
+                <span className="font-semibold text-slate-900 dark:text-white text-right break-all">
                   {selectedLead.contactName} ({selectedLead.email})
                 </span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Estimated Value:</span>
-                <span className="font-mono font-bold text-indigo-600 dark:text-indigo-400">
+              {selectedLead.company && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400">Company</span>
+                  <span className="text-slate-800 dark:text-slate-200">
+                    {selectedLead.company}
+                  </span>
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">Estimated Value</span>
+                <span className="font-mono tabular-nums font-bold text-violet-600 dark:text-violet-400">
                   {formatCurrency(selectedLead.estimatedValue || 0)}
                 </span>
               </div>
-              <div className="flex justify-between">
-                <span className="text-slate-500">Assigned Owner:</span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">Assigned Owner</span>
                 <span className="text-slate-800 dark:text-slate-200">
                   {selectedLead.assignedToName || 'Unassigned'}
                 </span>
               </div>
-              {!selectedLead.convertedCustomerId && (
-                <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex justify-end">
-                  <button
-                    onClick={() => handleConvertLead(selectedLead)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium cursor-pointer"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    Convert Qualified Lead to Customer
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">Follow-Up Date</span>
+                <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                  {selectedLead.followUpDate || 'None scheduled'}
+                </span>
+              </div>
+              {selectedLead.notes && (
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mb-1">
+                    Qualification Notes
+                  </div>
+                  <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                    {selectedLead.notes}
+                  </p>
                 </div>
+              )}
+
+              {selectedLead.convertedCustomerId ? (
+                canViewCrm ? (
+                  <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex justify-end">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() =>
+                        navigateToConvertedCustomer(Number(selectedLead.convertedCustomerId))
+                      }
+                      leftIcon={
+                        <UserCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      }
+                      rightIcon={<ArrowRight className="w-3.5 h-3.5" />}
+                    >
+                      Open Customer #{selectedLead.convertedCustomerId} in CRM
+                    </Button>
+                  </div>
+                ) : null
+              ) : (
+                canConvert && (
+                  <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex justify-end">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      loading={convertingId === selectedLead.id}
+                      onClick={() => setConvertTarget(selectedLead)}
+                      leftIcon={<UserPlus className="w-3.5 h-3.5" />}
+                      rightIcon={<ArrowRight className="w-3.5 h-3.5" />}
+                    >
+                      Convert Lead to Customer
+                    </Button>
+                  </div>
+                )
               )}
             </div>
 
             {/* Log New Activity Note */}
-            <form onSubmit={handleAddTimelineActivity} className="space-y-2">
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Log Call / Discovery / Follow-up Note
-              </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={newTimelineNote}
-                  onChange={(e) => setNewTimelineNote(e.target.value)}
-                  placeholder="e.g., Completed pricing walkthrough with procurement lead..."
-                  className="flex-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
-                />
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            {canEdit && (
+              <form onSubmit={handleAddTimelineActivity} className="space-y-2">
+                <label
+                  htmlFor="lead-timeline-note"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                 >
-                  <MessageSquarePlus className="w-3.5 h-3.5" />
-                  Log
-                </button>
-              </div>
-            </form>
+                  Log Call, Discovery, or Follow-Up Note
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="lead-timeline-note"
+                    type="text"
+                    value={newTimelineNote}
+                    onChange={(e) => setNewTimelineNote(e.target.value)}
+                    placeholder="e.g., Completed pricing walkthrough with procurement lead..."
+                    className="nx-input min-h-[44px] sm:min-h-[38px] flex-1 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+                  />
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    loading={timelineSubmitting}
+                    disabled={!newTimelineNote.trim()}
+                    leftIcon={<MessageSquarePlus className="w-3.5 h-3.5" />}
+                    className="whitespace-nowrap shrink-0"
+                  >
+                    Log Activity
+                  </Button>
+                </div>
+              </form>
+            )}
 
-            {/* Timeline Entries */}
+            {/* Activity Entries */}
             <div className="space-y-3">
-              <h4 className="text-xs font-mono uppercase tracking-wider text-slate-500">
-                Chronological Activity History
+              <h4 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Activity History ({selectedTimelineEntries.length})
               </h4>
-              {parseTimeline(selectedLead).length === 0 ? (
-                <div className="text-xs text-slate-500 p-4 rounded-lg border border-slate-200 dark:border-slate-800">
-                  No timeline entries logged yet.
+              {selectedTimelineEntries.length === 0 ? (
+                <div className="text-xs text-slate-500 dark:text-slate-400 p-4 rounded-lg border border-slate-200 dark:border-slate-800">
+                  No activity entries logged yet.
                 </div>
               ) : (
-                parseTimeline(selectedLead)
-                  .slice()
-                  .reverse()
-                  .map((entry: any, i: number) => (
+                <div className="space-y-2.5">
+                  {selectedTimelineEntries.map((entry, idx) => (
                     <div
-                      key={i}
-                      className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/40 dark:bg-slate-950/40 text-xs space-y-1"
+                      key={idx}
+                      className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/40 text-xs space-y-1.5"
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400 uppercase text-[10px]">
-                          {entry.action || 'ACTIVITY'}
-                        </span>
-                        <span className="font-mono text-[11px] text-slate-400">
-                          {entry.timestamp ? new Date(entry.timestamp).toLocaleString() : ''}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <StatusBadge tone="info">{entry.event}</StatusBadge>
+                        <span className="font-mono tabular-nums text-[11px] text-slate-400">
+                          {entry.timestamp
+                            ? new Date(entry.timestamp).toLocaleString()
+                            : 'Recorded'}
                         </span>
                       </div>
-                      <p className="text-slate-700 dark:text-slate-300">{entry.note}</p>
-                      <div className="text-[11px] font-mono text-slate-400">
-                        Actor: {entry.actor || 'Workspace Member'}
+                      {entry.detail && (
+                        <p className="text-slate-700 dark:text-slate-300 leading-relaxed">
+                          {entry.detail}
+                        </p>
+                      )}
+                      <div className="text-[11px] font-mono text-slate-400 break-all">
+                        Actor: {entry.actorEmail}
                       </div>
                     </div>
-                  ))
+                  ))}
+                </div>
               )}
             </div>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </Drawer>
     </div>
   );
 };

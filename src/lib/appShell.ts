@@ -55,20 +55,38 @@ export function resolveShellLayoutForWidth(
   };
 }
 
+export interface ModulePermissionRule {
+  role: string;
+  moduleKey: string;
+  canView?: boolean | null;
+}
+
 /**
  * Determines whether a given module is permitted to appear in navigation for the active role and Super Admin flag.
  * - Super Admin Control Center ('super-admin') requires isSuperAdmin === true.
- * - All other modules require effectiveRole to be included in module.allowedRoles.
+ * - All other modules require effectiveRole to be included in module.allowedRoles AND not revoked via roles_permissions.canView.
  */
 export function isModuleVisibleInNav(
   mod: Pick<ModuleConfig, 'id' | 'allowedRoles'>,
   effectiveRole: RoleType,
-  isSuperAdmin: boolean
+  isSuperAdmin: boolean,
+  permissions?: readonly ModulePermissionRule[] | null
 ): boolean {
   if (mod.id === 'super-admin') {
     return Boolean(isSuperAdmin);
   }
-  return mod.allowedRoles.includes(effectiveRole);
+  if (!mod.allowedRoles.includes(effectiveRole)) {
+    return false;
+  }
+  if (Array.isArray(permissions) && permissions.length > 0) {
+    const match = permissions.find(
+      (p) => p && p.role === effectiveRole && p.moduleKey === mod.id
+    );
+    if (match) {
+      return match.canView === true;
+    }
+  }
+  return true;
 }
 
 /**
@@ -77,9 +95,12 @@ export function isModuleVisibleInNav(
 export function getVisibleModulesForRole(
   effectiveRole: RoleType,
   isSuperAdmin: boolean,
-  modules: readonly ModuleConfig[] = NEXORA_MODULES
+  modules: readonly ModuleConfig[] = NEXORA_MODULES,
+  permissions?: readonly ModulePermissionRule[] | null
 ): ModuleConfig[] {
-  return modules.filter((mod) => isModuleVisibleInNav(mod, effectiveRole, isSuperAdmin));
+  return modules.filter((mod) =>
+    isModuleVisibleInNav(mod, effectiveRole, isSuperAdmin, permissions)
+  );
 }
 
 /**
@@ -88,9 +109,10 @@ export function getVisibleModulesForRole(
 export function getVisibleCategoriesForRole(
   effectiveRole: RoleType,
   isSuperAdmin: boolean,
-  modules: readonly ModuleConfig[] = NEXORA_MODULES
+  modules: readonly ModuleConfig[] = NEXORA_MODULES,
+  permissions?: readonly ModulePermissionRule[] | null
 ): Array<{ category: string; modules: ModuleConfig[] }> {
-  const visible = getVisibleModulesForRole(effectiveRole, isSuperAdmin, modules);
+  const visible = getVisibleModulesForRole(effectiveRole, isSuperAdmin, modules, permissions);
   return MODULE_CATEGORIES.map((category) => ({
     category,
     modules: visible.filter((m) => m.category === category),

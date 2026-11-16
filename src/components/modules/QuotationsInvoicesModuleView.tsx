@@ -32,7 +32,7 @@ interface CommercialDraftLine {
 }
 
 export const QuotationsInvoicesModuleView: React.FC = () => {
-  const { bundle, activeOrg, effectiveRole, apiRequest, formatCurrency } = useWorkspace();
+  const { bundle, activeOrg, effectiveRole, userProfile, apiRequest, formatCurrency } = useWorkspace();
 
   const [activeTab, setActiveTab] = useState<'invoices' | 'quotations'>('invoices');
   const [searchQuery, setSearchQuery] = useState('');
@@ -64,8 +64,27 @@ export const QuotationsInvoicesModuleView: React.FC = () => {
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [feedbackSuccess, setFeedbackSuccess] = useState<string | null>(null);
 
-  const canCreate = ['owner', 'admin', 'manager'].includes(effectiveRole);
-  const canEdit = ['owner', 'admin', 'manager'].includes(effectiveRole);
+  const isSuperAdmin = Boolean(userProfile?.isSuperAdmin);
+  const permissionsList = Array.isArray(bundle?.permissions) ? bundle.permissions : [];
+  const modulePerm = useMemo(() => {
+    if (isSuperAdmin || effectiveRole === 'owner' || effectiveRole === 'admin') {
+      return { canCreate: true, canEdit: true };
+    }
+    if (!permissionsList.length) {
+      return { canCreate: ['manager'].includes(effectiveRole), canEdit: ['manager'].includes(effectiveRole) };
+    }
+    const row = permissionsList.find((p: any) => p && typeof p === 'object' && p.role === effectiveRole && p.moduleKey === 'quotations-invoices');
+    if (!row) {
+      return { canCreate: false, canEdit: false };
+    }
+    return {
+      canCreate: row.canCreate === true || effectiveRole === 'manager',
+      canEdit: row.canEdit === true || effectiveRole === 'manager',
+    };
+  }, [permissionsList, effectiveRole, isSuperAdmin]);
+
+  const canCreate = modulePerm.canCreate;
+  const canEdit = modulePerm.canEdit;
 
   const invoices = bundle?.invoices || [];
   const invoiceItems = bundle?.invoiceItems || [];

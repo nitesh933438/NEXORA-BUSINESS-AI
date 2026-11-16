@@ -1,9 +1,63 @@
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { db } from '../db/index.ts';
-import { storageFiles } from '../db/schema.ts';
+import {
+  employeeDocuments,
+  employees,
+  expenses,
+  incomes,
+  organizations,
+  products,
+  storageFiles,
+  taskAttachments,
+  tasks,
+} from '../db/schema.ts';
 import { eq, and, isNull } from 'drizzle-orm';
 import crypto from 'crypto';
+
+export const ALLOWED_STORAGE_MODULES = [
+  'products-inventory',
+  'crm',
+  'quotations-invoices',
+  'projects-tasks',
+  'income-expenses',
+  'employees-hr',
+  'marketing-campaigns',
+  'profile-settings',
+] as const;
+
+export type StorageAllowedModule = (typeof ALLOWED_STORAGE_MODULES)[number];
+
+const ALLOWED_STORAGE_MODULE_SET = new Set<string>(ALLOWED_STORAGE_MODULES);
+
+export function isAllowedStorageModule(moduleKey: unknown): moduleKey is StorageAllowedModule {
+  return typeof moduleKey === 'string' && ALLOWED_STORAGE_MODULE_SET.has(moduleKey.trim());
+}
+
+export interface StorageTestAdapter {
+  putObject?: (params: {
+    bucket: string;
+    objectKey: string;
+    buffer: Buffer;
+    mimeType: string;
+    checksum: string;
+  }) => Promise<void>;
+  getSignedDownloadUrl?: (params: {
+    bucket: string;
+    objectKey: string;
+    expiresIn: number;
+  }) => Promise<string>;
+  deleteObject?: (params: { bucket: string; objectKey: string }) => Promise<void>;
+}
+
+let customTestStorageAdapter: StorageTestAdapter | null = null;
+
+export function setStorageAdapterForTesting(adapter: StorageTestAdapter | null) {
+  if (process.env.NODE_ENV !== 'test') {
+    throw new Error('setStorageAdapterForTesting can only be invoked in NODE_ENV=test');
+  }
+  customTestStorageAdapter = adapter;
+}
 
 const ALLOWED_MIME_TYPES = new Set([
   'image/jpeg',
@@ -59,6 +113,7 @@ export interface UploadFileOptions {
   buffer: Buffer;
   originalFilename: string;
   mimeType: string;
+  moduleKey?: StorageAllowedModule | string;
 }
 
 export class StorageError extends Error {
@@ -165,10 +220,23 @@ function validateFileSignature(buffer: Buffer, mimeType: string): void {
 }
 
 export async function uploadOrganizationFile(options: UploadFileOptions) {
-  const { organizationId, userId, buffer, originalFilename, mimeType } = options;
+  const { organizationId, userId, buffer, originalFilename, mimeType, moduleKey } = options;
 
   if (!organizationId || organizationId <= 0) {
     throw new StorageError('Invalid organization ID for file upload.', 400, 'INVALID_ORG');
+  }
+
+  let validatedModule: StorageAllowedModule | undefined;
+  if (moduleKey !== undefined) {
+    const trimmedModule = String(moduleKey).trim();
+    if (!isAllowedStorageModule(trimmedModule)) {
+      throw new StorageError(
+        `Invalid or disallowed storage module scope '${trimmedModule}'.`,
+        400,
+        'INVALID_STORAGE_MODULE'
+      );
+    }
+    validatedModule = trimmedModule;
   }
 
   if (!ALLOWED_MIME_TYPES.has(mimeType)) {
@@ -183,22 +251,32 @@ export async function uploadOrganizationFile(options: UploadFileOptions) {
   validateFileSignature(buffer, mimeType);
 
   const sanitizedFilename = originalFilename.replace(/[^a-zA-Z0-9_.-]/g, '_');
-  const uniqueKey = `org_${organizationId}/${crypto.randomUUID()}_${sanitizedFilename}`;
+  const modulePrefix = validatedModule ? `mod_${validatedModule}/` : '';
+  const uniqueKey = `org_${organizationId}/${modulePrefix}${crypto.randomUUID()}_${sanitizedFilename}`;
   const bucket = getStorageBucketName();
   const checksum = crypto.createHash('sha256').update(buffer).digest('hex');
 
-  const s3 = getR2Client();
-
   try {
-    await s3.send(
-      new PutObjectCommand({
-        Bucket: bucket,
-        Key: uniqueKey,
-        Body: buffer,
-        ContentType: mimeType,
-        ChecksumSHA256: checksum,
-      })
-    );
+    if (process.env.NODE_ENV === 'test' && customTestStorageAdapter?.putObject) {
+      await customTestStorageAdapter.putObject({
+        bucket,
+        objectKey: uniqueKey,
+        buffer,
+        mimeType,
+        checksum,
+      });
+    } else {
+      const s3 = getR2Client();
+      await s3.send(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: uniqueKey,
+          Body: buffer,
+          ContentType: mimeType,
+          ChecksumSHA256: checksum,
+        })
+      );
+    }
   } catch (error: any) {
     console.error('[STORAGE_UPLOAD_ERROR] Failed to upload object to R2:', error);
     throw new StorageError('Failed to upload file to persistent object storage.', 500, 'STORAGE_UPLOAD_FAILED');
@@ -222,6 +300,132 @@ export async function uploadOrganizationFile(options: UploadFileOptions) {
   return record;
 }
 
+export function extractStorageModuleFromObjectKey(
+  objectKey: string,
+  organizationId: number
+): StorageAllowedModule | null {
+  if (!objectKey || !organizationId) return null;
+  const match = objectKey.match(/^org_(\d+)\/mod_([a-z0-9-]+)\//);
+  if (!match) return null;
+  if (Number(match[1]) !== organizationId) return null;
+  const candidate = match[2];
+  return isAllowedStorageModule(candidate) ? candidate : null;
+}
+
+export type StorageEntityReferenceMap = Map<number, Set<StorageAllowedModule>>;
+
+function registerEntityFileRef(
+  refMap: StorageEntityReferenceMap,
+  organizationId: number,
+  rawUrl: string | null | undefined,
+  moduleKey: StorageAllowedModule
+) {
+  if (!rawUrl) return;
+  const match = String(rawUrl)
+    .trim()
+    .match(/^\/api\/organizations\/(\d+)\/storage\/download\/(\d+)$/);
+  if (!match) return;
+  if (Number(match[1]) !== organizationId) return;
+  const fileId = Number(match[2]);
+  if (!fileId || Number.isNaN(fileId)) return;
+  const existing = refMap.get(fileId) || new Set<StorageAllowedModule>();
+  existing.add(moduleKey);
+  refMap.set(fileId, existing);
+}
+
+export async function loadOrganizationStorageReferences(
+  organizationId: number
+): Promise<StorageEntityReferenceMap> {
+  const refMap: StorageEntityReferenceMap = new Map();
+
+  const [orgRows, productRows, expenseRows, incomeRows, empDocRows, empProfileRows, taskAttRows] =
+    await Promise.all([
+      db
+        .select({ logoUrl: organizations.logoUrl })
+        .from(organizations)
+        .where(eq(organizations.id, organizationId)),
+      db
+        .select({ imageUrl: products.imageUrl })
+        .from(products)
+        .where(eq(products.organizationId, organizationId)),
+      db
+        .select({ receiptUrl: expenses.receiptUrl })
+        .from(expenses)
+        .where(eq(expenses.organizationId, organizationId)),
+      db
+        .select({ attachmentUrl: incomes.attachmentUrl })
+        .from(incomes)
+        .where(eq(incomes.organizationId, organizationId)),
+      db
+        .select({ fileUrl: employeeDocuments.fileUrl })
+        .from(employeeDocuments)
+        .where(eq(employeeDocuments.organizationId, organizationId)),
+      db
+        .select({ profileImageUrl: employees.profileImageUrl })
+        .from(employees)
+        .where(eq(employees.organizationId, organizationId)),
+      db
+        .select({ fileUrl: taskAttachments.fileUrl })
+        .from(taskAttachments)
+        .innerJoin(tasks, eq(taskAttachments.taskId, tasks.id))
+        .where(eq(tasks.organizationId, organizationId)),
+    ]);
+
+  for (const row of orgRows) {
+    registerEntityFileRef(refMap, organizationId, row.logoUrl, 'profile-settings');
+  }
+  for (const row of productRows) {
+    registerEntityFileRef(refMap, organizationId, row.imageUrl, 'products-inventory');
+  }
+  for (const row of expenseRows) {
+    registerEntityFileRef(refMap, organizationId, row.receiptUrl, 'income-expenses');
+  }
+  for (const row of incomeRows) {
+    registerEntityFileRef(refMap, organizationId, row.attachmentUrl, 'income-expenses');
+  }
+  for (const row of empDocRows) {
+    registerEntityFileRef(refMap, organizationId, row.fileUrl, 'employees-hr');
+  }
+  for (const row of empProfileRows) {
+    registerEntityFileRef(refMap, organizationId, row.profileImageUrl, 'employees-hr');
+  }
+  for (const row of taskAttRows) {
+    registerEntityFileRef(refMap, organizationId, row.fileUrl, 'projects-tasks');
+  }
+
+  return refMap;
+}
+
+/**
+ * Classifies a stored file strictly from server-owned DB metadata & entity references.
+ * Fails closed (returns null) when classification is missing, invalid, or ambiguous.
+ */
+export function classifyStorageFile(
+  file: { id: number; organizationId: number; objectKey: string },
+  entityRefs: StorageEntityReferenceMap
+): StorageAllowedModule | null {
+  const linkedModules = entityRefs.get(file.id);
+  const keyModule = extractStorageModuleFromObjectKey(file.objectKey, file.organizationId);
+
+  if (linkedModules && linkedModules.size > 1) {
+    return null;
+  }
+
+  if (linkedModules && linkedModules.size === 1) {
+    const linkedModule = Array.from(linkedModules)[0];
+    if (keyModule && keyModule !== linkedModule) {
+      return null;
+    }
+    return linkedModule;
+  }
+
+  if (keyModule) {
+    return keyModule;
+  }
+
+  return null;
+}
+
 export async function getOrganizationFileSignedUrl(organizationId: number, fileId: number): Promise<string> {
   const [fileRecord] = await db
     .select()
@@ -238,13 +442,21 @@ export async function getOrganizationFileSignedUrl(organizationId: number, fileI
     throw new StorageError('File not found, deleted, or access denied.', 404, 'FILE_NOT_FOUND');
   }
 
+  const expiresIn = getSignedUrlExpirySeconds();
+
+  if (process.env.NODE_ENV === 'test' && customTestStorageAdapter?.getSignedDownloadUrl) {
+    return await customTestStorageAdapter.getSignedDownloadUrl({
+      bucket: fileRecord.bucket,
+      objectKey: fileRecord.objectKey,
+      expiresIn,
+    });
+  }
+
   const s3 = getR2Client();
   const command = new GetObjectCommand({
     Bucket: fileRecord.bucket,
     Key: fileRecord.objectKey,
   });
-
-  const expiresIn = getSignedUrlExpirySeconds();
 
   try {
     const signedUrl = await getSignedUrl(s3, command, { expiresIn });
@@ -259,26 +471,39 @@ export async function deleteOrganizationFile(organizationId: number, fileId: num
   const [fileRecord] = await db
     .select()
     .from(storageFiles)
-    .where(and(eq(storageFiles.id, fileId), eq(storageFiles.organizationId, organizationId)));
+    .where(
+      and(
+        eq(storageFiles.id, fileId),
+        eq(storageFiles.organizationId, organizationId),
+        isNull(storageFiles.deletedAt)
+      )
+    );
 
   if (!fileRecord) {
     throw new StorageError('File not found or access denied.', 404, 'FILE_NOT_FOUND');
   }
 
-  const s3 = getR2Client();
   try {
-    await s3.send(
-      new DeleteObjectCommand({
-        Bucket: fileRecord.bucket,
-        Key: fileRecord.objectKey,
-      })
-    );
+    if (process.env.NODE_ENV === 'test' && customTestStorageAdapter?.deleteObject) {
+      await customTestStorageAdapter.deleteObject({
+        bucket: fileRecord.bucket,
+        objectKey: fileRecord.objectKey,
+      });
+    } else {
+      const s3 = getR2Client();
+      await s3.send(
+        new DeleteObjectCommand({
+          Bucket: fileRecord.bucket,
+          Key: fileRecord.objectKey,
+        })
+      );
+    }
   } catch (error: any) {
     console.error('[STORAGE_DELETE_ERROR] Failed to delete object from R2:', error);
   }
 
   await db
     .update(storageFiles)
-    .set({ deletedAt: new Date() })
+    .set({ deletedAt: new Date(), updatedAt: new Date() })
     .where(eq(storageFiles.id, fileId));
 }

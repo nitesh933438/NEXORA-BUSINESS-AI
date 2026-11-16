@@ -28,6 +28,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     setSampleMode,
     effectiveRole,
     userProfile,
+    bundle,
   } = useWorkspace();
   const [query, setQuery] = useState('');
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -59,7 +60,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   const permittedModules = getVisibleModulesForRole(
     effectiveRole,
-    Boolean(userProfile?.isSuperAdmin)
+    Boolean(userProfile?.isSuperAdmin),
+    undefined,
+    bundle?.permissions
   );
 
   const q = query.trim().toLowerCase();

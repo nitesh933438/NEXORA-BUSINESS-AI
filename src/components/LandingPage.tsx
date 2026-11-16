@@ -10,11 +10,13 @@ import {
 } from 'lucide-react';
 import { useWorkspace } from '../context/WorkspaceContext.tsx';
 import { NEXORA_MODULES } from '../config/modules.ts';
+import { ThemeModeSelector } from './ui/ThemeModeSelector.tsx';
 import heroBusinessCommandImage from '../assets/images/hero_business_command_1794482878520.jpg';
 import bentoSupplyInventoryImage from '../assets/images/bento_supply_inventory_1794482879210.jpg';
 
 export const LandingPage: React.FC = () => {
-  const { enterWorkspaceSandbox, signInWithGoogle, setActiveModule } = useWorkspace();
+  const { enterWorkspaceSandbox, signInWithGoogle, setActiveModule, theme, resolvedTheme, setTheme } =
+    useWorkspace();
   const [heroImgError, setHeroImgError] = useState(false);
   const [bentoImgError, setBentoImgError] = useState(false);
 
@@ -52,17 +54,17 @@ export const LandingPage: React.FC = () => {
     <div className="min-h-screen bg-slate-50 dark:bg-[#0B0F19] text-slate-900 dark:text-slate-100">
       {/* Top Bar Contract: Strictly 3 Zones separated by gap-8 */}
       <header className="sticky top-0 z-40 bg-slate-50/90 dark:bg-[#0B0F19]/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800/80">
-        <div className="max-w-7xl mx-auto flex items-center justify-between gap-8 px-6 py-4">
+        <div className="max-w-7xl mx-auto flex items-center justify-between gap-3 sm:gap-8 px-4 sm:px-6 py-3 sm:py-4">
           {/* Zone 1: Single text element wordmark */}
           <a
             href="#top"
-            className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
+            className="font-display text-sm sm:text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
           >
             NEXORA BUSINESS AI
           </a>
 
           {/* Zone 2: 4 concise single-line navigation links */}
-          <nav className="hidden md:flex items-center gap-8 text-sm font-medium text-slate-600 dark:text-slate-300">
+          <nav className="hidden md:flex items-center gap-6 lg:gap-8 text-sm font-medium text-slate-600 dark:text-slate-300">
             <a
               href="#capabilities"
               className="hover:text-violet-600 dark:hover:text-violet-400 hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
@@ -92,8 +94,9 @@ export const LandingPage: React.FC = () => {
           {/* Zone 3: 1 primary action */}
           <div className="flex items-center shrink-0">
             <button
+              type="button"
               onClick={enterWorkspaceSandbox}
-              className="px-4 py-2 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-500 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="min-h-[40px] px-3 sm:px-4 py-2 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-500 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               Launch Workspace
             </button>
@@ -102,12 +105,12 @@ export const LandingPage: React.FC = () => {
       </header>
 
       {/* Section 1: Hero Proposition */}
-      <section id="top" className="max-w-7xl mx-auto px-6 pt-14 pb-16 lg:pt-20 lg:pb-24">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
+      <section id="top" className="max-w-7xl mx-auto px-4 sm:px-6 pt-8 pb-12 sm:pt-14 sm:pb-16 lg:pt-20 lg:pb-24">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-stretch">
           {/* Left Column: Value Proposition */}
           <div className="lg:col-span-7 flex flex-col justify-between">
             <div>
-              <div className="flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400 mb-5">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-medium text-slate-500 dark:text-slate-400 mb-4 sm:mb-5">
                 <span>Multi-Tenant Enterprise SaaS</span>
                 <span aria-hidden="true">·</span>
                 <span>PostgreSQL Relational Core</span>
@@ -116,36 +119,52 @@ export const LandingPage: React.FC = () => {
               </div>
 
               <h1
-                className="font-display font-bold tracking-tight text-slate-900 dark:text-white leading-[1.08] mb-6"
+                className="font-display font-bold tracking-tight text-slate-900 dark:text-white leading-[1.08] mb-5 sm:mb-6"
                 style={{
-                  fontSize: 'clamp(2.25rem, 4vw, 3.75rem)',
+                  fontSize: 'clamp(2rem, 4vw, 3.75rem)',
                   textWrap: 'balance',
                 }}
               >
                 Your Complete AI-Powered Business Operating System.
               </h1>
 
-              <p className="text-base lg:text-lg text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl mb-8">
+              <p className="text-sm sm:text-base lg:text-lg text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl mb-6 sm:mb-8">
                 NEXORA BUSINESS AI unifies CRM, lead pipelines, inventory ledgers, commercial
                 invoicing, HR operations, and server-side Gemini business intelligence inside a
                 strictly isolated multi-tenant workspace built for growing companies.
               </p>
 
-              <div className="flex flex-wrap items-center gap-4 mb-10">
+              <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-3 sm:gap-4 mb-6">
                 <button
+                  type="button"
                   onClick={enterWorkspaceSandbox}
-                  className="inline-flex items-center gap-2 px-6 py-3 text-sm font-semibold text-white bg-violet-600 hover:bg-violet-500 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 px-6 py-3 text-sm font-semibold text-white bg-violet-600 hover:bg-violet-500 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <span>Open Live Workspace</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
 
                 <button
+                  type="button"
                   onClick={signInWithGoogle}
-                  className="inline-flex items-center gap-2 px-5 py-3 text-sm font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-violet-500/50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="w-full sm:w-auto min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-violet-500/50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <span>Sign In with Google OAuth</span>
                 </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 mb-8">
+                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  Appearance Mode
+                </span>
+                <ThemeModeSelector
+                  theme={theme}
+                  resolvedTheme={resolvedTheme}
+                  onChange={setTheme}
+                  ariaLabel="Landing page theme preference selector"
+                  size="sm"
+                  showActiveStatus
+                />
               </div>
             </div>
 
@@ -160,7 +179,7 @@ export const LandingPage: React.FC = () => {
 
           {/* Right Column: Hero Visual Carrier */}
           <div className="lg:col-span-5 flex">
-            <div className="relative w-full rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-900 flex flex-col justify-end min-h-[340px]">
+            <div className="relative w-full rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-900 flex flex-col justify-end min-h-[260px] sm:min-h-[340px]">
               {!heroImgError ? (
                 <img
                   src={heroBusinessCommandImage}
@@ -174,27 +193,27 @@ export const LandingPage: React.FC = () => {
                   <Building2 className="w-16 h-16 text-violet-400/40" />
                 </div>
               )}
-              <div className=" inset-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent absolute" />
-              <div className="relative z-10 p-6 text-white">
+              <div className="inset-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent absolute" />
+              <div className="relative z-10 p-4 sm:p-6 text-white">
                 <div className="text-xs text-slate-300 mb-1">
                   Tenant Isolation Architecture · Cloud SQL PostgreSQL
                 </div>
-                <p className="font-display text-base font-semibold leading-snug mb-3">
+                <p className="font-display text-sm sm:text-base font-semibold leading-snug mb-3">
                   Every organization operates in a dedicated relational boundary with role-verified
                   server endpoints.
                 </p>
-                <div className="grid grid-cols-3 gap-4 pt-3 border-t border-white/15 font-mono tabular-nums text-xs">
+                <div className="grid grid-cols-3 gap-2 sm:gap-4 pt-3 border-t border-white/15 font-mono tabular-nums text-xs">
                   <div>
-                    <div className="text-slate-400">Relational Tables</div>
-                    <div className="text-sm font-semibold text-white">21 Active</div>
+                    <div className="text-[11px] sm:text-xs text-slate-400">Relational Tables</div>
+                    <div className="text-xs sm:text-sm font-semibold text-white">21 Active</div>
                   </div>
                   <div>
-                    <div className="text-slate-400">Core Modules</div>
-                    <div className="text-sm font-semibold text-white">20 Routes</div>
+                    <div className="text-[11px] sm:text-xs text-slate-400">Core Modules</div>
+                    <div className="text-xs sm:text-sm font-semibold text-white">20 Routes</div>
                   </div>
                   <div>
-                    <div className="text-slate-400">RBAC Tiers</div>
-                    <div className="text-sm font-semibold text-white">4 Levels</div>
+                    <div className="text-[11px] sm:text-xs text-slate-400">RBAC Tiers</div>
+                    <div className="text-xs sm:text-sm font-semibold text-white">4 Levels</div>
                   </div>
                 </div>
               </div>
@@ -242,7 +261,7 @@ export const LandingPage: React.FC = () => {
       {/* Section 2: Asymmetric Bento Capabilities Grid */}
       <section
         id="capabilities"
-        className="max-w-7xl mx-auto px-6 py-16 border-t border-slate-200 dark:border-slate-800/80"
+        className="max-w-7xl mx-auto px-4 sm:px-6 py-12 sm:py-16 border-t border-slate-200 dark:border-slate-800/80"
       >
         <div className="max-w-2xl mb-12">
           <div className="text-xs font-medium text-violet-600 dark:text-violet-400 mb-2">
@@ -410,7 +429,7 @@ export const LandingPage: React.FC = () => {
       {/* Section 3: Proof of Impact & Attributable Case Studies (Adjacent to Capabilities) */}
       <section
         id="proof"
-        className="max-w-7xl mx-auto px-6 py-16 border-t border-slate-200 dark:border-slate-800/80"
+        className="max-w-7xl mx-auto px-4 sm:px-6 py-12 sm:py-16 border-t border-slate-200 dark:border-slate-800/80"
       >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
           <div className="lg:col-span-5">
@@ -469,7 +488,7 @@ export const LandingPage: React.FC = () => {
       {/* Section 4: Complete 20-Module Architectural Index */}
       <section
         id="modules"
-        className="max-w-7xl mx-auto px-6 py-16 border-t border-slate-200 dark:border-slate-800/80"
+        className="max-w-7xl mx-auto px-4 sm:px-6 py-12 sm:py-16 border-t border-slate-200 dark:border-slate-800/80"
       >
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 mb-10">
           <div>
@@ -516,7 +535,7 @@ export const LandingPage: React.FC = () => {
       {/* Section 5: Audience-Named Pricing & Conversion */}
       <section
         id="pricing"
-        className="max-w-7xl mx-auto px-6 py-16 border-t border-slate-200 dark:border-slate-800/80"
+        className="max-w-7xl mx-auto px-4 sm:px-6 py-12 sm:py-16 border-t border-slate-200 dark:border-slate-800/80"
       >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-10">
           {/* Pricing Cards */}
@@ -689,26 +708,34 @@ export const LandingPage: React.FC = () => {
       </section>
 
       {/* Quiet Footer */}
-      <footer className="border-t border-slate-200 dark:border-slate-800/80 py-10 px-6">
-        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
-          <div className="flex items-center gap-3">
+      <footer className="border-t border-slate-200 dark:border-slate-800/80 py-10 px-4 sm:px-6">
+        <div className="max-w-7xl mx-auto flex flex-col lg:flex-row items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
+          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 sm:gap-3 text-center sm:text-left">
             <span className="font-display font-bold text-slate-900 dark:text-white">
               NEXORA BUSINESS AI
             </span>
             <span aria-hidden="true">·</span>
             <span>Your Complete AI-Powered Business Operating System</span>
           </div>
-          <div className="flex items-center gap-6">
+          <div className="flex flex-wrap items-center justify-center gap-4 sm:gap-6">
+            <ThemeModeSelector
+              theme={theme}
+              resolvedTheme={resolvedTheme}
+              onChange={setTheme}
+              ariaLabel="Footer theme preference selector"
+              size="sm"
+            />
             <button
+              type="button"
               onClick={enterWorkspaceSandbox}
-              className="hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer"
+              className="hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer whitespace-nowrap"
             >
               Workspace Console
             </button>
-            <a href="#modules" className="hover:text-slate-900 dark:hover:text-white transition-colors">
+            <a href="#modules" className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap">
               20-Module Directory
             </a>
-            <span>© 2026 NEXORA Inc.</span>
+            <span className="whitespace-nowrap">© 2026 NEXORA Inc.</span>
           </div>
         </div>
       </footer>

@@ -6,11 +6,19 @@ import { requireAuth, AuthRequest, isDevRoleSimulationEnabled } from './src/midd
 import { createRateLimiter } from './src/middleware/rateLimit.ts';
 import { AppSecurityError } from './src/lib/validation.ts';
 import {
+  filterBundleByRolePermissions,
+  getUtf8ByteLength,
+  MAX_CSV_BYTES,
+  parseCustomersCsvText,
+} from './src/lib/crmModule.ts';
+import { parseProductsCsvText } from './src/lib/inventoryModule.ts';
+import {
   createOrganizationForUser,
   createWorkspaceRecord,
   getOrCreateUser,
   getUserOrganizations,
   getWorkspaceBundle,
+  resolveUserPermissionsMap,
   updateOrganizationSettings,
   verifyTenantAccess,
 } from './src/db/repository.ts';
@@ -57,11 +65,7 @@ import {
   updateKanbanTask,
 } from './src/db/phase4Workflows.ts';
 import { processAiChat } from './src/db/aiWorkflow.ts';
-import {
-  getBusinessPerformanceSummary,
-  getProfitLoss,
-  getRevenueStats,
-} from './src/db/aiTools.ts';
+import { getOrganizationAnalyticsSummaryBundle } from './src/db/aiTools.ts';
 import { db } from './src/db/index.ts';
 import {
   aiConversations,
@@ -74,6 +78,10 @@ import {
   storageFiles,
 } from './src/db/schema.ts';
 import {
+  ALLOWED_STORAGE_MODULES,
+  classifyStorageFile,
+  isAllowedStorageModule,
+  loadOrganizationStorageReferences,
   uploadOrganizationFile,
   getOrganizationFileSignedUrl,
   deleteOrganizationFile,
@@ -174,6 +182,13 @@ function handleControllerError(res: Response, error: unknown, fallbackMessage: s
       code: error.code,
     });
   }
+  const pgCode = (error as any)?.code || (error as any)?.cause?.code;
+  if (pgCode === '23505') {
+    return res.status(409).json({
+      error: 'A record with the same unique identifier already exists.',
+      code: 'DUPLICATE_CONFLICT',
+    });
+  }
   console.error(fallbackMessage, error);
   return res.status(500).json({
     error: fallbackMessage,
@@ -201,14 +216,43 @@ export function createApp() {
     next();
   });
 
-  app.use(
-    express.json({
-      limit: '256kb',
-      verify: (req: any, _res, buf) => {
-        req.rawBody = buf.toString('utf8');
-      },
-    })
-  );
+  const standardJsonParser = express.json({
+    limit: '256kb',
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf.toString('utf8');
+    },
+  });
+
+  const csvImportJsonParser = express.json({ limit: '1536kb' });
+  const csvImportTextParser = express.text({
+    type: ['text/csv', 'text/plain'],
+    limit: '600kb',
+  });
+  const storageUploadJsonParser = express.json({ limit: '8mb' });
+
+  const runScopedBodyParser = (
+    parser: express.RequestHandler,
+    req: Request,
+    res: Response
+  ): Promise<void> =>
+    new Promise((resolve, reject) => {
+      parser(req, res, (err?: any) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+
+  app.use((req: Request, res: Response, next) => {
+    if (
+      req.method === 'POST' &&
+      /^\/api\/organizations\/[^/]+\/((customers|products)\/import-csv|storage\/upload)\/?$/.test(
+        req.path
+      )
+    ) {
+      return next();
+    }
+    return standardJsonParser(req, res, next);
+  });
 
   const generalApiLimiter = createRateLimiter({
     windowMs: 60_000,
@@ -337,7 +381,12 @@ export function createApp() {
           return res.status(access.statusCode).json({ error: access.reason });
         }
 
-        const bundle = await getWorkspaceBundle(orgId);
+        const rawBundle = await getWorkspaceBundle(orgId);
+        const bundle = filterBundleByRolePermissions(
+          rawBundle,
+          access.role || 'employee',
+          Boolean(user.isSuperAdmin)
+        );
         res.json({
           ...bundle,
           effectiveRole: access.role,
@@ -368,15 +417,66 @@ export function createApp() {
         const email = req.user!.email || 'user@nexora-os.io';
         const user = await getOrCreateUser(uid, email);
 
-        const access = await verifyTenantAccess(
+        const uploadModule = String(req.query?.module || '').trim();
+        if (!uploadModule || !isAllowedStorageModule(uploadModule)) {
+          // Verify membership & overview edit first so unauthorized employees receive 403,
+          // and never permit unclassified or 'overview' uploads even for privileged roles.
+          const baseAccess = await verifyTenantAccess(
+            user.id,
+            orgId,
+            'overview',
+            'edit',
+            req.devRequestedRoleSimulation
+          );
+          if (!baseAccess.allowed) {
+            return res.status(baseAccess.statusCode).json({ error: baseAccess.reason });
+          }
+          return res.status(400).json({
+            error: `A valid module scope (?module=...) is required for storage uploads. Allowed modules: ${ALLOWED_STORAGE_MODULES.join(', ')}.`,
+            code: 'INVALID_STORAGE_MODULE',
+          });
+        }
+
+        let access = await verifyTenantAccess(
           user.id,
           orgId,
-          'overview',
+          uploadModule,
           'edit',
           req.devRequestedRoleSimulation
         );
+        if (!access.allowed && uploadModule !== 'profile-settings') {
+          access = await verifyTenantAccess(
+            user.id,
+            orgId,
+            uploadModule,
+            'create',
+            req.devRequestedRoleSimulation
+          );
+        }
         if (!access.allowed) {
           return res.status(access.statusCode).json({ error: access.reason });
+        }
+
+        try {
+          await runScopedBodyParser(storageUploadJsonParser, req, res);
+        } catch (parseErr: any) {
+          if (
+            parseErr?.type === 'entity.too.large' ||
+            parseErr?.status === 413 ||
+            parseErr?.statusCode === 413
+          ) {
+            return res.status(413).json({
+              error: 'Uploaded file payload exceeds the maximum allowed request size.',
+              code: 'PAYLOAD_TOO_LARGE',
+            });
+          }
+          if (parseErr?.type === 'entity.parse.failed' || parseErr instanceof SyntaxError) {
+            return res.status(400).json({
+              error: 'Malformed JSON request body.',
+              code: 'INVALID_JSON',
+            });
+          }
+          throw parseErr;
         }
 
         const { filename, mimeType, base64Data } = req.body || {};
@@ -391,9 +491,21 @@ export function createApp() {
           buffer,
           originalFilename: filename,
           mimeType,
+          moduleKey: uploadModule,
         });
 
-        res.status(201).json({ file: record });
+        const downloadUrl = `/api/organizations/${orgId}/storage/download/${record.id}`;
+        const signedUrl = await getOrganizationFileSignedUrl(orgId, record.id).catch(() => null);
+
+        res.status(201).json({
+          file: {
+            ...record,
+            moduleKey: uploadModule,
+            downloadUrl,
+          },
+          downloadUrl,
+          signedUrl,
+        });
       } catch (error: any) {
         if (error instanceof StorageError) {
           return res.status(error.statusCode).json({ error: error.message, code: error.code });
@@ -403,7 +515,7 @@ export function createApp() {
     }
   );
 
-  // 3a.2 List organization files
+  // 3a.2 List organization files (module-scoped, fail-closed on unclassified files)
   app.get(
     '/api/organizations/:orgId/storage/files',
     generalApiLimiter,
@@ -419,31 +531,82 @@ export function createApp() {
         const email = req.user!.email || 'user@nexora-os.io';
         const user = await getOrCreateUser(uid, email);
 
-        const access = await verifyTenantAccess(
-          user.id,
-          orgId,
-          'overview',
-          'view',
-          req.devRequestedRoleSimulation
-        );
-        if (!access.allowed) {
-          return res.status(access.statusCode).json({ error: access.reason });
+        const requestedModuleRaw = req.query?.module;
+        const requestedModule =
+          typeof requestedModuleRaw === 'string' && requestedModuleRaw.trim() !== ''
+            ? requestedModuleRaw.trim()
+            : null;
+
+        if (requestedModule !== null && !isAllowedStorageModule(requestedModule)) {
+          return res.status(400).json({
+            error: `Invalid storage module filter '${requestedModule}'.`,
+            code: 'INVALID_STORAGE_MODULE',
+          });
         }
 
-        const files = await db
-          .select()
-          .from(storageFiles)
-          .where(and(eq(storageFiles.organizationId, orgId), isNull(storageFiles.deletedAt)))
-          .orderBy(desc(storageFiles.createdAt));
+        const permResult = await resolveUserPermissionsMap(
+          user.id,
+          orgId,
+          ALLOWED_STORAGE_MODULES,
+          req.devRequestedRoleSimulation
+        );
+        if (!permResult.allowed) {
+          return res.status(permResult.statusCode).json({ error: permResult.reason });
+        }
 
-        res.json({ files });
+        if (requestedModule !== null && !permResult.moduleViewMap[requestedModule]) {
+          return res.status(403).json({
+            error: `Insufficient permissions: Role '${String(permResult.role || '').toUpperCase()}' cannot view files for module '${requestedModule}'.`,
+          });
+        }
+
+        const hasAnyStorageView = ALLOWED_STORAGE_MODULES.some(
+          (mod) => permResult.moduleViewMap[mod] === true
+        );
+        if (!hasAnyStorageView) {
+          return res.status(403).json({
+            error: 'Insufficient permissions: No storage module view access configured for your role.',
+          });
+        }
+
+        const [rawFiles, entityRefs] = await Promise.all([
+          db
+            .select()
+            .from(storageFiles)
+            .where(and(eq(storageFiles.organizationId, orgId), isNull(storageFiles.deletedAt)))
+            .orderBy(desc(storageFiles.createdAt)),
+          loadOrganizationStorageReferences(orgId),
+        ]);
+
+        const authorizedFiles = [];
+        for (const file of rawFiles) {
+          const classifiedModule = classifyStorageFile(file, entityRefs);
+          if (!classifiedModule) continue;
+          if (!permResult.moduleViewMap[classifiedModule]) continue;
+          if (requestedModule && classifiedModule !== requestedModule) continue;
+          authorizedFiles.push({
+            id: file.id,
+            organizationId: file.organizationId,
+            uploadedByUserId: file.uploadedByUserId,
+            originalFilename: file.originalFilename,
+            mimeType: file.mimeType,
+            fileSize: file.fileSize,
+            checksum: file.checksum,
+            moduleKey: classifiedModule,
+            downloadUrl: `/api/organizations/${orgId}/storage/download/${file.id}`,
+            createdAt: file.createdAt,
+            updatedAt: file.updatedAt,
+          });
+        }
+
+        res.json({ files: authorizedFiles });
       } catch (error) {
         handleControllerError(res, error, 'Failed to list organization files.');
       }
     }
   );
 
-  // 3a.3 Get signed download URL
+  // 3a.3 Get signed download URL (strictly module-aware & fail-closed before presign)
   app.get(
     '/api/organizations/:orgId/storage/download/:fileId',
     generalApiLimiter,
@@ -460,10 +623,55 @@ export function createApp() {
         const email = req.user!.email || 'user@nexora-os.io';
         const user = await getOrCreateUser(uid, email);
 
+        const permResult = await resolveUserPermissionsMap(
+          user.id,
+          orgId,
+          ALLOWED_STORAGE_MODULES,
+          req.devRequestedRoleSimulation
+        );
+        if (!permResult.allowed) {
+          return res.status(permResult.statusCode).json({ error: permResult.reason });
+        }
+
+        const [fileRecord] = await db
+          .select()
+          .from(storageFiles)
+          .where(
+            and(
+              eq(storageFiles.id, fileId),
+              eq(storageFiles.organizationId, orgId),
+              isNull(storageFiles.deletedAt)
+            )
+          );
+
+        if (!fileRecord) {
+          const hasAnyStorageView = ALLOWED_STORAGE_MODULES.some(
+            (mod) => permResult.moduleViewMap[mod] === true
+          );
+          if (!hasAnyStorageView) {
+            return res.status(403).json({
+              error: 'Insufficient permissions: No storage module view access configured for your role.',
+            });
+          }
+          return res.status(404).json({
+            error: 'File not found, deleted, or access denied.',
+            code: 'FILE_NOT_FOUND',
+          });
+        }
+
+        const entityRefs = await loadOrganizationStorageReferences(orgId);
+        const classifiedModule = classifyStorageFile(fileRecord, entityRefs);
+        if (!classifiedModule) {
+          return res.status(403).json({
+            error: 'Storage file classification is missing or invalid; access denied.',
+            code: 'STORAGE_FILE_UNCLASSIFIED',
+          });
+        }
+
         const access = await verifyTenantAccess(
           user.id,
           orgId,
-          'overview',
+          classifiedModule,
           'view',
           req.devRequestedRoleSimulation
         );
@@ -482,7 +690,7 @@ export function createApp() {
     }
   );
 
-  // 3a.4 Delete file
+  // 3a.4 Delete file (strictly module-aware & fail-closed before deletion)
   app.delete(
     '/api/organizations/:orgId/storage/files/:fileId',
     mutationApiLimiter,
@@ -499,13 +707,59 @@ export function createApp() {
         const email = req.user!.email || 'user@nexora-os.io';
         const user = await getOrCreateUser(uid, email);
 
-        const access = await verifyTenantAccess(
+        const permResult = await resolveUserPermissionsMap(
           user.id,
           orgId,
-          'overview',
-          'edit',
+          ALLOWED_STORAGE_MODULES,
           req.devRequestedRoleSimulation
         );
+        if (!permResult.allowed) {
+          return res.status(permResult.statusCode).json({ error: permResult.reason });
+        }
+
+        const [fileRecord] = await db
+          .select()
+          .from(storageFiles)
+          .where(
+            and(
+              eq(storageFiles.id, fileId),
+              eq(storageFiles.organizationId, orgId),
+              isNull(storageFiles.deletedAt)
+            )
+          );
+
+        if (!fileRecord) {
+          return res.status(404).json({
+            error: 'File not found or access denied.',
+            code: 'FILE_NOT_FOUND',
+          });
+        }
+
+        const entityRefs = await loadOrganizationStorageReferences(orgId);
+        const classifiedModule = classifyStorageFile(fileRecord, entityRefs);
+        if (!classifiedModule) {
+          return res.status(403).json({
+            error: 'Storage file classification is missing or invalid; access denied.',
+            code: 'STORAGE_FILE_UNCLASSIFIED',
+          });
+        }
+
+        let access = await verifyTenantAccess(
+          user.id,
+          orgId,
+          classifiedModule,
+          'delete',
+          req.devRequestedRoleSimulation
+        );
+        if (!access.allowed) {
+          access = await verifyTenantAccess(
+            user.id,
+            orgId,
+            classifiedModule,
+            'edit',
+            req.devRequestedRoleSimulation
+          );
+        }
         if (!access.allowed) {
           return res.status(access.statusCode).json({ error: access.reason });
         }
@@ -721,7 +975,16 @@ export function createApp() {
         if (!access.allowed) {
           return res.status(access.statusCode).json({ error: access.reason });
         }
-        const profile = await getCustomerProfile360(orgId, customerId);
+        const leadsAccess = await verifyTenantAccess(
+          user.id,
+          orgId,
+          'leads',
+          'view',
+          req.devRequestedRoleSimulation
+        );
+        const profile = await getCustomerProfile360(orgId, customerId, {
+          includeConvertedLeads: Boolean(leadsAccess.allowed),
+        });
         res.json(profile);
       } catch (error) {
         handleControllerError(res, error, 'Failed to load customer 360 profile.');
@@ -750,11 +1013,73 @@ export function createApp() {
         if (!access.allowed) {
           return res.status(access.statusCode).json({ error: access.reason });
         }
+
+        try {
+          const isTextCsv = Boolean(req.is(['text/csv', 'text/plain']));
+          await runScopedBodyParser(
+            isTextCsv ? csvImportTextParser : csvImportJsonParser,
+            req,
+            res
+          );
+        } catch (parseErr: any) {
+          if (
+            parseErr?.type === 'entity.too.large' ||
+            parseErr?.status === 413 ||
+            parseErr?.statusCode === 413
+          ) {
+            return res.status(413).json({
+              error: 'CSV import payload exceeds maximum allowed request size.',
+              code: 'PAYLOAD_TOO_LARGE',
+            });
+          }
+          if (parseErr?.type === 'entity.parse.failed' || parseErr instanceof SyntaxError) {
+            return res.status(400).json({
+              error: 'Malformed JSON request body.',
+              code: 'INVALID_JSON',
+            });
+          }
+          throw parseErr;
+        }
+
+        let rowsToImport: Array<Record<string, any>> | null = null;
+        const rawCsvSource =
+          typeof req.body === 'string'
+            ? req.body
+            : typeof req.body?.csvText === 'string'
+              ? req.body.csvText
+              : null;
+
+        if (rawCsvSource !== null) {
+          if (getUtf8ByteLength(rawCsvSource) > MAX_CSV_BYTES) {
+            return res.status(413).json({
+              error: 'CSV payload exceeds the 512 KB maximum size limit.',
+              code: 'CSV_PAYLOAD_TOO_LARGE',
+            });
+          }
+          const parsedCsv = parseCustomersCsvText(rawCsvSource);
+          if (parsedCsv.error) {
+            return res.status(400).json({
+              error: parsedCsv.error,
+              code: 'INVALID_CSV',
+            });
+          }
+          rowsToImport = parsedCsv.rows;
+        } else if (Array.isArray(req.body?.rows)) {
+          rowsToImport = req.body.rows;
+        }
+
+        if (!rowsToImport) {
+          return res.status(400).json({
+            error: 'Provide csvText or rows array for customer CSV import.',
+            code: 'INVALID_IMPORT_PAYLOAD',
+          });
+        }
+
         const result = await importCustomersBatchWorkflow(
           orgId,
           user.id,
           user.email,
-          req.body?.rows || []
+          rowsToImport
         );
         res.status(201).json(result);
       } catch (error) {
@@ -835,15 +1160,29 @@ export function createApp() {
           return res.status(400).json({ error: 'Invalid organization or lead ID.' });
         }
         const user = await getOrCreateUser(req.user!.uid, req.user!.email || 'user@nexora-os.io');
-        const access = await verifyTenantAccess(
+        const leadAccess = await verifyTenantAccess(
           user.id,
           orgId,
           'leads',
           'edit',
           req.devRequestedRoleSimulation
         );
-        if (!access.allowed) {
-          return res.status(access.statusCode).json({ error: access.reason });
+        if (!leadAccess.allowed) {
+          return res.status(leadAccess.statusCode).json({ error: leadAccess.reason });
+        }
+        const crmCreateAccess = await verifyTenantAccess(
+          user.id,
+          orgId,
+          'crm',
+          'create',
+          req.devRequestedRoleSimulation
+        );
+        if (!crmCreateAccess.allowed) {
+          return res.status(crmCreateAccess.statusCode).json({
+            error:
+              crmCreateAccess.reason ||
+              'Lead conversion requires permission to create CRM customer accounts.',
+          });
         }
         const result = await convertLeadToCustomerWorkflow(orgId, user.id, user.email, leadId);
         res.json(result);
@@ -911,7 +1250,8 @@ export function createApp() {
           user.email,
           orderId,
           req.body?.status,
-          req.body?.note
+          req.body?.note,
+          req.body?.warehouseId
         );
         res.json({ order });
       } catch (error) {
@@ -1255,11 +1595,101 @@ export function createApp() {
         if (!access.allowed) {
           return res.status(access.statusCode).json({ error: access.reason });
         }
+
+        const contentType = String(req.headers['content-type'] || '').toLowerCase();
+        const isTextCsv =
+          contentType.includes('text/csv') || contentType.includes('text/plain');
+
+        try {
+          await runScopedBodyParser(
+            isTextCsv ? csvImportTextParser : csvImportJsonParser,
+            req,
+            res
+          );
+        } catch (parseErr: any) {
+          if (
+            parseErr?.type === 'entity.too.large' ||
+            parseErr?.status === 413 ||
+            parseErr?.statusCode === 413
+          ) {
+            return res.status(413).json({
+              error: 'Products CSV import payload exceeds maximum allowed request size.',
+              code: 'PAYLOAD_TOO_LARGE',
+            });
+          }
+          if (parseErr?.type === 'entity.parse.failed' || parseErr instanceof SyntaxError) {
+            return res.status(400).json({
+              error: 'Malformed JSON request body.',
+              code: 'INVALID_JSON',
+            });
+          }
+          throw parseErr;
+        }
+
+        let rowsToImport: Array<Record<string, any>> | null = null;
+        const rawCsvSource =
+          typeof req.body === 'string'
+            ? req.body
+            : typeof req.body?.csvText === 'string'
+              ? req.body.csvText
+              : null;
+
+        if (rawCsvSource !== null) {
+          if (getUtf8ByteLength(rawCsvSource) > MAX_CSV_BYTES) {
+            return res.status(413).json({
+              error: 'CSV payload exceeds the 512 KB maximum size limit.',
+              code: 'CSV_PAYLOAD_TOO_LARGE',
+            });
+          }
+          const parsedCsv = parseProductsCsvText(rawCsvSource);
+          if (parsedCsv.errors && parsedCsv.errors.length > 0) {
+            return res.status(400).json({
+              error: parsedCsv.errors[0],
+              code: 'INVALID_CSV',
+              details: parsedCsv.errors,
+            });
+          }
+          rowsToImport = parsedCsv.rows;
+        } else if (Array.isArray(req.body?.rows)) {
+          if (getUtf8ByteLength(JSON.stringify(req.body.rows)) > MAX_CSV_BYTES) {
+            return res.status(413).json({
+              error: 'CSV import JSON rows payload exceeds the 512 KB maximum size limit.',
+              code: 'CSV_PAYLOAD_TOO_LARGE',
+            });
+          }
+          if (req.body.rows.length > 500) {
+            return res.status(400).json({
+              error: 'Maximum 500 products per CSV import.',
+              code: 'CSV_ROW_LIMIT_EXCEEDED',
+            });
+          }
+          const sanitizedRows: Array<Record<string, any>> = [];
+          for (let idx = 0; idx < req.body.rows.length; idx++) {
+            const row = req.body.rows[idx];
+            if (!row || typeof row !== 'object' || Array.isArray(row)) {
+              return res.status(400).json({
+                error: `Row ${idx + 1} must be a valid product object.`,
+                code: 'INVALID_IMPORT_ROW',
+              });
+            }
+            const { organizationId: _ignoredOrgId, ...safeRow } = row;
+            sanitizedRows.push(safeRow);
+          }
+          rowsToImport = sanitizedRows;
+        }
+
+        if (!rowsToImport || rowsToImport.length === 0) {
+          return res.status(400).json({
+            error: 'Provide csvText or rows array for product CSV import.',
+            code: 'INVALID_IMPORT_PAYLOAD',
+          });
+        }
+
         const result = await importProductsCsvWorkflow(
           orgId,
           user.id,
           user.email,
-          req.body?.rows || []
+          rowsToImport
         );
         res.status(201).json(result);
       } catch (error) {
@@ -1293,6 +1723,42 @@ export function createApp() {
         res.status(201).json({ warehouse });
       } catch (error) {
         handleControllerError(res, error, 'Failed to create warehouse.');
+      }
+    }
+  );
+
+  app.put(
+    '/api/organizations/:orgId/warehouses/:warehouseId',
+    mutationApiLimiter,
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const orgId = Number(req.params.orgId);
+        const warehouseId = Number(req.params.warehouseId);
+        if (!orgId || Number.isNaN(orgId) || !warehouseId || Number.isNaN(warehouseId)) {
+          return res.status(400).json({ error: 'Invalid organization or warehouse ID.' });
+        }
+        const user = await getOrCreateUser(req.user!.uid, req.user!.email || 'user@nexora-os.io');
+        const access = await verifyTenantAccess(
+          user.id,
+          orgId,
+          'products-inventory',
+          'edit',
+          req.devRequestedRoleSimulation
+        );
+        if (!access.allowed) {
+          return res.status(access.statusCode).json({ error: access.reason });
+        }
+        const warehouse = await upsertWarehouseWorkflow(
+          orgId,
+          user.id,
+          user.email,
+          req.body || {},
+          warehouseId
+        );
+        res.json({ warehouse });
+      } catch (error) {
+        handleControllerError(res, error, 'Failed to update warehouse.');
       }
     }
   );
@@ -2121,7 +2587,8 @@ export function createApp() {
           user.id,
           process.env.GEMINI_API_KEY || '',
           message,
-          parsedConversationId
+          parsedConversationId,
+          { devRequestedRoleSimulation: req.devRequestedRoleSimulation }
         );
 
         // Meter usage
@@ -2220,19 +2687,46 @@ export function createApp() {
     async (req: AuthRequest, res: Response) => {
       try {
         const orgId = Number(req.params.orgId);
+        if (!orgId || Number.isNaN(orgId) || orgId <= 0) {
+          return res.status(400).json({ error: 'Invalid organization ID.' });
+        }
         const user = await getOrCreateUser(req.user!.uid, req.user!.email || 'user@nexora-os.io');
-        const access = await verifyTenantAccess(user.id, orgId, 'analytics-reports', 'view', req.devRequestedRoleSimulation);
-        if (!access.allowed) return res.status(access.statusCode).json({ error: access.reason });
+        const permRes = await resolveUserPermissionsMap(
+          user.id,
+          orgId,
+          [
+            'analytics-reports',
+            'quotations-invoices',
+            'income-expenses',
+            'leads',
+            'projects-tasks',
+            'products-inventory',
+          ],
+          req.devRequestedRoleSimulation
+        );
+        if (!permRes.allowed) {
+          return res.status(permRes.statusCode).json({ error: permRes.reason });
+        }
+        if (permRes.moduleViewMap['analytics-reports'] !== true) {
+          return res.status(403).json({
+            error: `Insufficient permissions: Role '${(permRes.role || 'employee').toUpperCase()}' cannot perform 'view' on 'analytics-reports'.`,
+          });
+        }
 
-        const summary = await getBusinessPerformanceSummary(orgId);
-        const revenue = await getRevenueStats(orgId);
-        const profitLoss = await getProfitLoss(orgId);
+        const hasFullAnalyticsSubModules =
+          permRes.moduleViewMap['quotations-invoices'] === true &&
+          permRes.moduleViewMap['income-expenses'] === true &&
+          permRes.moduleViewMap['leads'] === true &&
+          permRes.moduleViewMap['projects-tasks'] === true &&
+          permRes.moduleViewMap['products-inventory'] === true;
 
-        res.json({
-          summary,
-          revenue,
-          profitLoss,
-        });
+        const analyticsBundle = hasFullAnalyticsSubModules
+          ? await getOrganizationAnalyticsSummaryBundle(orgId)
+          : await getOrganizationAnalyticsSummaryBundle(orgId, {
+              allowedModules: permRes.moduleViewMap,
+            });
+
+        res.json(analyticsBundle);
       } catch (error) {
         handleControllerError(res, error, 'Failed to load analytics summary.');
       }
@@ -2449,8 +2943,23 @@ export function createApp() {
       try {
         const orgId = Number(req.params.orgId);
         const user = await getOrCreateUser(req.user!.uid, req.user!.email || 'user@nexora-os.io');
-        const access = await verifyTenantAccess(user.id, orgId, 'whatsapp', 'view', req.devRequestedRoleSimulation);
-        if (!access.allowed) return res.status(access.statusCode).json({ error: access.reason });
+        const permRes = await resolveUserPermissionsMap(
+          user.id,
+          orgId,
+          ['whatsapp', 'crm', 'leads'],
+          req.devRequestedRoleSimulation
+        );
+        if (!permRes.allowed) {
+          return res.status(permRes.statusCode).json({ error: permRes.reason });
+        }
+        if (permRes.moduleViewMap['whatsapp'] !== true) {
+          return res.status(403).json({
+            error: `Insufficient permissions: Role '${(permRes.role || 'employee').toUpperCase()}' cannot perform 'view' on 'whatsapp'.`,
+          });
+        }
+
+        const allowCrm = permRes.moduleViewMap['crm'] === true;
+        const allowLeads = permRes.moduleViewMap['leads'] === true;
 
         const convs = await db
           .select()
@@ -2458,7 +2967,16 @@ export function createApp() {
           .where(eq(conversations.organizationId, orgId))
           .orderBy(desc(conversations.lastMessageAt));
 
-        res.json({ conversations: convs });
+        const sanitizedConvs =
+          allowCrm && allowLeads
+            ? convs
+            : convs.map((conv) => ({
+                ...conv,
+                customerId: allowCrm ? conv.customerId : null,
+                leadId: allowLeads ? conv.leadId : null,
+              }));
+
+        res.json({ conversations: sanitizedConvs });
       } catch (error) {
         handleControllerError(res, error, 'Failed to fetch conversations.');
       }
@@ -3356,6 +3874,23 @@ export function createApp() {
       }
     }
   );
+
+  // Structured JSON error responses for body-parser limits and malformed JSON payloads
+  app.use((err: any, _req: Request, res: Response, next: express.NextFunction) => {
+    if (err?.type === 'entity.too.large' || err?.status === 413 || err?.statusCode === 413) {
+      return res.status(413).json({
+        error: 'Request payload exceeds maximum allowed size.',
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+    }
+    if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+      return res.status(400).json({
+        error: 'Malformed JSON request body.',
+        code: 'INVALID_JSON',
+      });
+    }
+    return next(err);
+  });
 
   return app;
 }

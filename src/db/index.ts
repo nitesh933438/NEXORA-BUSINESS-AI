@@ -32,6 +32,30 @@ async function getInitializedPglite(): Promise<PGlite> {
           await pg.exec(migrationSql);
         }
       }
+      const storageCheckRes = await pg.query<{ reg: string | null }>(
+        "SELECT to_regclass('public.storage_files') AS reg"
+      );
+      if (!storageCheckRes.rows[0]?.reg) {
+        await pg.exec(`
+          CREATE TABLE IF NOT EXISTS "storage_files" (
+            "id" serial PRIMARY KEY NOT NULL,
+            "organization_id" integer NOT NULL REFERENCES "public"."organizations"("id") ON DELETE cascade ON UPDATE no action,
+            "uploaded_by_user_id" integer REFERENCES "public"."users"("id") ON DELETE set null ON UPDATE no action,
+            "storage_provider" text DEFAULT 'cloudflare-r2' NOT NULL,
+            "bucket" text NOT NULL,
+            "object_key" text NOT NULL UNIQUE,
+            "original_filename" text NOT NULL,
+            "mime_type" text NOT NULL,
+            "file_size" integer NOT NULL,
+            "checksum" text,
+            "created_at" timestamp DEFAULT now() NOT NULL,
+            "updated_at" timestamp DEFAULT now() NOT NULL,
+            "deleted_at" timestamp
+          );
+          CREATE INDEX IF NOT EXISTS "storage_files_org_idx" ON "storage_files" USING btree ("organization_id");
+          CREATE INDEX IF NOT EXISTS "storage_files_key_idx" ON "storage_files" USING btree ("object_key");
+        `);
+      }
       return pg;
     })();
   }

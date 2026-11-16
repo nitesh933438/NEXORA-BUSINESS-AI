@@ -18,6 +18,7 @@ import {
   products,
   subscriptions,
   users,
+  warehouseStock,
 } from '../src/db/schema.ts';
 import { setTokenVerifierForTesting } from '../src/middleware/auth.ts';
 import {
@@ -460,13 +461,14 @@ test('E2E Scenario 2: Create product -> Configure inventory -> Create purchase o
   });
   assert.equal(transferRes.status, 201);
 
-  // 5. Sell 8 units via Sales Order -> Total stock becomes 30 - 8 = 22
+  // 5. Sell 8 units via Sales Order from Warehouse A -> Total stock becomes 30 - 8 = 22, Warehouse A becomes 25 - 8 = 17
   const sellOrderRes = await apiRequest(`/api/organizations/${e2eOrgId}/orders`, {
     method: 'POST',
     token: 'token-e2e-owner',
     body: {
       customerId,
       customerName: 'Vikramaditya Rao',
+      warehouseId: warehouseAId,
       status: 'confirmed',
       taxRate: 18,
       items: [
@@ -482,12 +484,24 @@ test('E2E Scenario 2: Create product -> Configure inventory -> Create purchase o
   });
   assert.equal(sellOrderRes.status, 201);
 
-  // 6. Verify Product Stock & Inventory Ledger
+  // 6. Verify Product Stock, Warehouse Stock & Inventory Ledger
   const [updatedProd] = await db
     .select()
     .from(products)
     .where(and(eq(products.id, hwProductId), eq(products.organizationId, e2eOrgId)));
   assert.equal(updatedProd.stockQuantity, 22);
+
+  const [updatedWhAStock] = await db
+    .select()
+    .from(warehouseStock)
+    .where(
+      and(
+        eq(warehouseStock.organizationId, e2eOrgId),
+        eq(warehouseStock.warehouseId, warehouseAId),
+        eq(warehouseStock.productId, hwProductId)
+      )
+    );
+  assert.equal(updatedWhAStock.quantity, 17);
 
   const ledgerRows = await db
     .select()

@@ -1,6 +1,16 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useEffect, useId, useRef, useSyncExternalStore } from 'react';
+import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
-import { handleDialogKeyDown, lockBodyScroll } from '../../lib/appShell.ts';
+import { handleDialogKeyDown } from '../../lib/appShell.ts';
+import {
+  getOverlayServerSnapshot,
+  getOverlaySnapshot,
+  getOverlayZIndexClass,
+  isTopmostOverlay,
+  registerOverlay,
+  subscribeOverlayStack,
+  updateOverlayHandler,
+} from '../../lib/overlayManager.ts';
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -38,8 +48,17 @@ export const Modal: React.FC<ModalProps> = ({
   className = '',
 }) => {
   const titleId = useId();
+  const overlayId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previousActiveElementRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useSyncExternalStore(
+    subscribeOverlayStack,
+    getOverlaySnapshot,
+    getOverlayServerSnapshot
+  );
 
   useEffect(() => {
     if (!isOpen) return;
@@ -48,10 +67,12 @@ export const Modal: React.FC<ModalProps> = ({
       previousActiveElementRef.current = (document.activeElement as HTMLElement) || null;
     }
 
-    const unlockScroll = lockBodyScroll();
+    const stableClose = () => onCloseRef.current();
+    const unregister = registerOverlay(overlayId, stableClose);
 
+    let isCancelled = false;
     const focusTimer = window.setTimeout(() => {
-      if (!dialogRef.current) return;
+      if (isCancelled || !dialogRef.current || !isTopmostOverlay(overlayId)) return;
       const autoFocusEl = dialogRef.current.querySelector<HTMLElement>('[autofocus]');
       if (autoFocusEl) {
         autoFocusEl.focus();
@@ -64,12 +85,13 @@ export const Modal: React.FC<ModalProps> = ({
     }, 10);
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab' || !isTopmostOverlay(overlayId)) return;
       const focusableNodes = dialogRef.current
         ? Array.from(dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
         : [];
       handleDialogKeyDown(event, {
         isOpen: true,
-        onClose,
+        onClose: stableClose,
         focusableElements: focusableNodes,
         activeElement: (document.activeElement as HTMLElement) || null,
       });
@@ -78,23 +100,33 @@ export const Modal: React.FC<ModalProps> = ({
     window.addEventListener('keydown', onKeyDown);
 
     return () => {
+      isCancelled = true;
       window.clearTimeout(focusTimer);
       window.removeEventListener('keydown', onKeyDown);
-      unlockScroll();
-      if (previousActiveElementRef.current && typeof previousActiveElementRef.current.focus === 'function') {
-        previousActiveElementRef.current.focus();
+      unregister();
+      const prevEl = previousActiveElementRef.current;
+      if (prevEl && typeof prevEl.focus === 'function' && prevEl.isConnected) {
+        prevEl.focus();
       }
     };
-  }, [isOpen, onClose]);
+  }, [isOpen, overlayId]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    updateOverlayHandler(overlayId, () => onCloseRef.current());
+  }, [isOpen, overlayId, onClose]);
 
   if (!isOpen) return null;
 
-  return (
+  const zClass = getOverlayZIndexClass(overlayId);
+
+  const modalNode = (
     <div
-      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
+      className={`fixed inset-0 ${zClass} bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4`}
       role="dialog"
       aria-modal="true"
       aria-labelledby={titleId}
+      data-overlay-id={overlayId}
     >
       <div
         className="fixed inset-0"
@@ -147,4 +179,9 @@ export const Modal: React.FC<ModalProps> = ({
       </div>
     </div>
   );
+
+  if (typeof document !== 'undefined' && document.body) {
+    return createPortal(modalNode, document.body);
+  }
+  return modalNode;
 };

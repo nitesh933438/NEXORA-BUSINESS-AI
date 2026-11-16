@@ -230,7 +230,7 @@ describe('Phase UI-2 — Responsive Application Shell & Navigation Security', ()
     assert.ok(appShellSource.includes('setMobileMenuOpen(false);'));
 
     // Role-filtered navigation in both AppShell and CommandPalette
-    assert.ok(appShellSource.includes('getVisibleCategoriesForRole(effectiveRole, isSuperAdmin)'));
+    assert.ok(appShellSource.includes('getVisibleCategoriesForRole('));
     assert.ok(commandPaletteSource.includes('getVisibleModulesForRole('));
 
     // Three-state theme selector present in both header and mobile drawer

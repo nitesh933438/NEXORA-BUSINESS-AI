@@ -1,4 +1,5 @@
 import React from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   AlertTriangle,
@@ -97,13 +98,21 @@ export const ToastNotification: React.FC<ToastNotificationProps> = ({
   message,
   onClose,
 }) => {
-  return (
-    <div className="fixed bottom-4 right-4 z-50 max-w-sm w-[calc(100vw-2rem)] shadow-xl">
+  const toastNode = (
+    <div
+      data-toast-portal="true"
+      className="fixed bottom-4 right-4 z-[100] max-w-sm w-[calc(100vw-2rem)] shadow-xl pointer-events-auto"
+    >
       <AlertBanner tone={tone} onDismiss={onClose}>
         {message}
       </AlertBanner>
     </div>
   );
+
+  if (typeof document !== 'undefined' && document.body) {
+    return createPortal(toastNode, document.body);
+  }
+  return toastNode;
 };
 
 export interface SkeletonLoaderProps {

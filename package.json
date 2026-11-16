@@ -7,7 +7,7 @@
     "dev": "tsx server.ts",
     "build": "vite build",
     "start": "tsx server.ts",
-    "test": "cross-env NODE_ENV=test tsx --test tests/security.test.ts tests/phase7-automation.test.ts tests/phase8-billing.test.ts tests/phase9-superadmin.test.ts tests/storage.test.ts tests/theme.test.ts tests/appShell.test.ts tests/uiComponents.test.ts tests/dashboardAnalytics.test.ts tests/e2e-complete-audit.test.ts",
+    "test": "cross-env NODE_ENV=test tsx --test tests/security.test.ts tests/phase7-automation.test.ts tests/phase8-billing.test.ts tests/phase9-superadmin.test.ts tests/storage.test.ts tests/theme.test.ts tests/appShell.test.ts tests/uiComponents.test.ts tests/dashboardAnalytics.test.ts tests/e2e-complete-audit.test.ts tests/crmModule.test.ts tests/inventoryModule.test.ts tests/phase5b4-remediation.test.ts",
     "preview": "vite preview",
     "check": "tsc --noEmit",
     "lint": "tsc --noEmit",

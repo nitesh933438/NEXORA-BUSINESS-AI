@@ -9,11 +9,14 @@ import { eq, and } from 'drizzle-orm';
 import {
   uploadOrganizationFile,
   getOrganizationFileSignedUrl,
+  deleteOrganizationFile,
   getSignedUrlExpirySeconds,
+  setStorageAdapterForTesting,
   StorageError,
 } from '../src/services/storage.ts';
 
 test('Phase 3A.1: Storage Security Hardening & Magic-Byte Validation Tests', async (t) => {
+  process.env.NODE_ENV = 'test';
   const app = createApp();
   const server = http.createServer(app);
 
@@ -25,21 +28,62 @@ test('Phase 3A.1: Storage Security Hardening & Magic-Byte Validation Tests', asy
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
   try {
-    // 1. Valid PNG signature accepted
-    await t.test('Valid PNG signature is accepted', async () => {
-      // PNG magic bytes: 89 50 4E 47 0D 0A 1A 0A + dummy payload
+    // 1. Valid PNG signature accepted & persisted cleanly into PGlite storage_files via test adapter
+    await t.test('Valid PNG signature is accepted and stored with module-scoped key', async () => {
       const pngBuffer = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
-      // Should not throw StorageError during signature validation (will attempt R2 upload which is mocked)
+      const [org] = await db
+        .insert(organizations)
+        .values({ name: 'Storage Test Org', slug: `storage-test-${Date.now()}` })
+        .returning();
+      const [user] = await db
+        .insert(users)
+        .values({ uid: `storage-uid-${Date.now()}`, email: `storage-${Date.now()}@nexora.test`, fullName: 'Storage Tester' })
+        .returning();
+
+      const putCalls: string[] = [];
+      const deletedKeys: string[] = [];
+      setStorageAdapterForTesting({
+        putObject: async ({ objectKey }) => {
+          putCalls.push(objectKey);
+        },
+        getSignedDownloadUrl: async ({ objectKey, expiresIn }) =>
+          `https://mock-r2.local/${objectKey}?expires=${expiresIn}`,
+        deleteObject: async ({ objectKey }) => {
+          deletedKeys.push(objectKey);
+        },
+      });
+
       try {
-        await uploadOrganizationFile({
-          organizationId: 1,
+        const record = await uploadOrganizationFile({
+          organizationId: org.id,
+          userId: user.id,
           buffer: pngBuffer,
           originalFilename: 'test.png',
           mimeType: 'image/png',
+          moduleKey: 'products-inventory',
         });
-      } catch (err: any) {
-        // If it throws, ensure it's not a signature error (e.g. S3 network mock error is fine)
-        assert.notStrictEqual(err.code, 'INVALID_SIGNATURE');
+
+        assert.strictEqual(putCalls.length, 1);
+        assert.ok(record.objectKey.startsWith(`org_${org.id}/mod_products-inventory/`));
+        assert.strictEqual(record.organizationId, org.id);
+
+        const signedUrl = await getOrganizationFileSignedUrl(org.id, record.id);
+        assert.ok(signedUrl.includes(record.objectKey));
+        assert.ok(signedUrl.includes('expires=900'));
+
+        await deleteOrganizationFile(org.id, record.id);
+        assert.deepStrictEqual(deletedKeys, [record.objectKey]);
+
+        await assert.rejects(
+          () => getOrganizationFileSignedUrl(org.id, record.id),
+          (err: any) => err instanceof StorageError && err.code === 'FILE_NOT_FOUND'
+        );
+      } finally {
+        setStorageAdapterForTesting(null);
+        await db.delete(storageFiles).where(eq(storageFiles.organizationId, org.id));
+        await db.delete(organizationMemberships).where(eq(organizationMemberships.organizationId, org.id));
+        await db.delete(organizations).where(eq(organizations.id, org.id));
+        await db.delete(users).where(eq(users.id, user.id));
       }
     });
 
@@ -239,6 +283,7 @@ test('Phase 3A.1: Storage Security Hardening & Magic-Byte Validation Tests', asy
     });
 
   } finally {
+    setStorageAdapterForTesting(null);
     await new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });

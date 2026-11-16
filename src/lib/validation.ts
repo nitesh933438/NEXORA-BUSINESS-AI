@@ -47,7 +47,18 @@ export function validatePositiveAmount(
   fieldName: string,
   allowZero = true
 ): string {
-  const num = typeof value === 'number' ? value : Number(value ?? 0);
+  if (
+    value === undefined ||
+    value === null ||
+    typeof value === 'boolean' ||
+    (typeof value !== 'number' && typeof value !== 'string')
+  ) {
+    throw new AppSecurityError(400, 'INVALID_AMOUNT', `${fieldName} must be a valid number.`);
+  }
+  if (typeof value === 'string' && value.trim() === '') {
+    throw new AppSecurityError(400, 'INVALID_AMOUNT', `${fieldName} must be a valid number.`);
+  }
+  const num = typeof value === 'number' ? value : Number(value.trim());
   if (Number.isNaN(num) || !Number.isFinite(num)) {
     throw new AppSecurityError(400, 'INVALID_AMOUNT', `${fieldName} must be a valid number.`);
   }
@@ -295,10 +306,15 @@ export function validateRecordPayload(entityType: string, payload: Record<string
     if (name.length < 2) {
       throw new AppSecurityError(400, 'INVALID_PRODUCT', 'Product name is required.');
     }
-    const stockQuantity = Math.floor(Number(payload.stockQuantity ?? 0));
-    const reorderLevel = Math.floor(Number(payload.reorderLevel ?? 10));
-    if (Number.isNaN(stockQuantity) || stockQuantity < 0) {
-      throw new AppSecurityError(400, 'INVALID_STOCK', 'Stock quantity must be 0 or greater.');
+    const rawStock = payload.stockQuantity ?? 0;
+    const stockQuantity = typeof rawStock === 'boolean' ? NaN : Number(rawStock);
+    if (!Number.isFinite(stockQuantity) || !Number.isInteger(stockQuantity)) {
+      throw new AppSecurityError(400, 'INVALID_STOCK', 'Stock quantity must be a whole integer.');
+    }
+    const rawReorder = payload.reorderLevel ?? 10;
+    const reorderLevel = typeof rawReorder === 'boolean' ? NaN : Number(rawReorder);
+    if (!Number.isFinite(reorderLevel) || !Number.isInteger(reorderLevel) || reorderLevel < 0) {
+      throw new AppSecurityError(400, 'INVALID_REORDER_LEVEL', 'Reorder level must be a non-negative integer.');
     }
     return {
       name,
@@ -306,7 +322,7 @@ export function validateRecordPayload(entityType: string, payload: Record<string
       category: sanitizeText(payload.category || 'General', 80),
       unitPrice: validatePositiveAmount(payload.unitPrice ?? 0, 'Unit price', true),
       stockQuantity,
-      reorderLevel: Number.isNaN(reorderLevel) || reorderLevel < 0 ? 10 : reorderLevel,
+      reorderLevel,
     };
   }
 

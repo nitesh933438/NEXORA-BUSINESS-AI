@@ -27,7 +27,7 @@ interface UserProfile {
   isSuperAdmin: boolean;
 }
 
-interface WorkspaceContextValue {
+export interface WorkspaceContextValue {
   viewMode: 'landing' | 'app';
   setViewMode: (mode: 'landing' | 'app') => void;
   activeModule: ModuleId;
@@ -91,7 +91,7 @@ interface WorkspaceContextValue {
   formatCurrency: (amount: number | string) => string;
 }
 
-const WorkspaceContext = createContext<WorkspaceContextValue | undefined>(undefined);
+export const WorkspaceContext = createContext<WorkspaceContextValue | undefined>(undefined);
 
 const CURRENCY_LOCALES: Record<string, { locale: string; currency: string }> = {
   USD: { locale: 'en-US', currency: 'USD' },

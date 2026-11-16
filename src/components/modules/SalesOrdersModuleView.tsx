@@ -10,9 +10,17 @@ import {
   Search,
   ShoppingCart,
   Trash2,
+  Warehouse,
   X,
 } from 'lucide-react';
 import { useWorkspace } from '../../context/WorkspaceContext.tsx';
+import {
+  evaluateWarehouseOrderFulfillment,
+  InventoryTransactionRecord,
+  ProductRecord,
+  WarehouseRecord,
+  WarehouseStockRecord,
+} from '../../lib/inventoryModule.ts';
 
 interface OrderDraftLine {
   productId: string;
@@ -24,36 +32,63 @@ interface OrderDraftLine {
   taxRate: string;
 }
 
-export const SalesOrdersModuleView: React.FC = () => {
+export interface SalesOrdersModuleViewProps {
+  initialBuilderOpen?: boolean;
+  initialOrderStatus?: 'draft' | 'confirmed';
+  initialLines?: OrderDraftLine[];
+  initialSelectedWarehouseId?: string;
+  initialDetailOrderId?: number | null;
+  initialDetailWarehouseId?: string;
+}
+
+export const SalesOrdersModuleView: React.FC<SalesOrdersModuleViewProps> = ({
+  initialBuilderOpen = false,
+  initialOrderStatus = 'confirmed',
+  initialLines,
+  initialSelectedWarehouseId = '',
+  initialDetailOrderId = null,
+  initialDetailWarehouseId = '',
+}) => {
   const { bundle, activeOrg, effectiveRole, apiRequest, formatCurrency, setActiveModule } =
     useWorkspace();
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
 
-  const [builderOpen, setBuilderOpen] = useState(false);
+  const [builderOpen, setBuilderOpen] = useState(initialBuilderOpen);
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [customerName, setCustomerName] = useState('');
-  const [initialStatus, setInitialStatus] = useState<'draft' | 'confirmed'>('confirmed');
+  const [initialStatus, setInitialStatus] = useState<'draft' | 'confirmed'>(initialOrderStatus);
+  const [selectedWarehouseId, setSelectedWarehouseId] = useState<string>(initialSelectedWarehouseId);
   const [orderNotes, setOrderNotes] = useState('');
-  const [lines, setLines] = useState<OrderDraftLine[]>([
-    {
-      productId: '',
-      sku: 'SKU-100',
-      productName: 'Enterprise License Pack',
-      quantity: 1,
-      unitPrice: '1200',
-      discountAmount: '0',
-      taxRate: String(activeOrg?.defaultTaxRate || '18'),
-    },
-  ]);
+  const [lines, setLines] = useState<OrderDraftLine[]>(
+    initialLines && initialLines.length > 0
+      ? initialLines
+      : [
+          {
+            productId: '',
+            sku: 'SKU-100',
+            productName: 'Enterprise License Pack',
+            quantity: 1,
+            unitPrice: '1200',
+            discountAmount: '0',
+            taxRate: String(activeOrg?.defaultTaxRate || '18'),
+          },
+        ]
+  );
 
   const [submitting, setSubmitting] = useState(false);
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [feedbackSuccess, setFeedbackSuccess] = useState<string | null>(null);
 
+  const initialFoundDetailOrder =
+    initialDetailOrderId !== null && initialDetailOrderId !== undefined
+      ? (bundle?.orders || []).find((o: any) => o.id === initialDetailOrderId) || null
+      : null;
+
   // Order Details Modal
-  const [detailOrder, setDetailOrder] = useState<any | null>(null);
+  const [detailOrder, setDetailOrder] = useState<any | null>(initialFoundDetailOrder);
+  const [detailWarehouseId, setDetailWarehouseId] = useState<string>(initialDetailWarehouseId);
   const [confirmCancelOrderId, setConfirmCancelOrderId] = useState<number | null>(null);
 
   const canCreate = ['owner', 'admin', 'manager'].includes(effectiveRole);
@@ -62,7 +97,13 @@ export const SalesOrdersModuleView: React.FC = () => {
   const orders = bundle?.orders || [];
   const orderItems = bundle?.orderItems || [];
   const customers = (bundle?.customers || []).filter((c: any) => !c.isArchived);
-  const products = bundle?.products || [];
+  const products = (bundle?.products || []) as ProductRecord[];
+  const activeProducts = products.filter((p) => !p.isArchived);
+  const warehouses = (bundle?.warehouses || []) as WarehouseRecord[];
+  const activeWarehouses = warehouses.filter((w) => w.status === 'active');
+  const warehouseStock = (bundle?.warehouseStock || []) as WarehouseStockRecord[];
+  const inventoryTransactions = (bundle?.inventoryTransactions || []) as InventoryTransactionRecord[];
+  const allowNegativeStock = Boolean(activeOrg?.allowNegativeStock);
 
   const filteredOrders = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -101,12 +142,26 @@ export const SalesOrdersModuleView: React.FC = () => {
     };
   }, [lines]);
 
+  const builderFulfillmentCheck = useMemo(
+    () =>
+      evaluateWarehouseOrderFulfillment(
+        lines,
+        selectedWarehouseId,
+        warehouses,
+        warehouseStock,
+        products,
+        allowNegativeStock
+      ),
+    [lines, selectedWarehouseId, warehouses, warehouseStock, products, allowNegativeStock]
+  );
+
   const openOrderBuilder = () => {
     const firstCustomer = customers[0];
-    const firstProduct = products[0];
+    const firstProduct = activeProducts[0];
     setSelectedCustomerId(firstCustomer ? String(firstCustomer.id) : '');
     setCustomerName(firstCustomer ? firstCustomer.name : '');
     setInitialStatus('confirmed');
+    setSelectedWarehouseId('');
     setOrderNotes('');
     setLines([
       {
@@ -172,11 +227,24 @@ export const SalesOrdersModuleView: React.FC = () => {
 
   const handleCreateOrder = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSubmitting(true);
     setFeedbackError(null);
     setFeedbackSuccess(null);
+
+    if (
+      initialStatus === 'confirmed' &&
+      builderFulfillmentCheck.hasCatalogProducts &&
+      !builderFulfillmentCheck.eligible
+    ) {
+      setFeedbackError(
+        builderFulfillmentCheck.error ||
+          'Select an active fulfillment warehouse with sufficient stock.'
+      );
+      return;
+    }
+
+    setSubmitting(true);
     try {
-      const payload = {
+      const payload: Record<string, any> = {
         customerId: selectedCustomerId ? Number(selectedCustomerId) : null,
         customerName: customerName.trim(),
         status: initialStatus,
@@ -192,6 +260,9 @@ export const SalesOrdersModuleView: React.FC = () => {
           taxRate: Number(l.taxRate || 0),
         })),
       };
+      if (initialStatus === 'confirmed' && selectedWarehouseId) {
+        payload.warehouseId = Number(selectedWarehouseId);
+      }
       const res = await apiRequest('/orders', {
         method: 'POST',
         body: payload,
@@ -210,13 +281,40 @@ export const SalesOrdersModuleView: React.FC = () => {
   const handleOrderStatusTransition = async (orderId: number, nextStatus: string) => {
     setFeedbackError(null);
     setFeedbackSuccess(null);
+    const targetOrder = detailOrder?.id === orderId ? detailOrder : orders.find((o: any) => o.id === orderId);
+    const targetLines = getOrderLines(orderId);
+    const transitioningToDeducted =
+      ['confirmed', 'processing', 'completed'].includes(nextStatus) &&
+      !Boolean(targetOrder?.stockDeducted);
+
+    if (transitioningToDeducted) {
+      const check = evaluateWarehouseOrderFulfillment(
+        targetLines,
+        detailWarehouseId,
+        warehouses,
+        warehouseStock,
+        products,
+        allowNegativeStock
+      );
+      if (check.hasCatalogProducts && !check.eligible) {
+        setFeedbackError(
+          check.error || 'Select an active fulfillment warehouse with sufficient stock.'
+        );
+        return;
+      }
+    }
+
     try {
+      const body: Record<string, any> = {
+        status: nextStatus,
+        note: `Status transitioned to ${nextStatus.toUpperCase()}`,
+      };
+      if (transitioningToDeducted && detailWarehouseId) {
+        body.warehouseId = Number(detailWarehouseId);
+      }
       const res = await apiRequest(`/orders/${orderId}/status`, {
         method: 'PATCH',
-        body: {
-          status: nextStatus,
-          note: `Status transitioned to ${nextStatus.toUpperCase()}`,
-        },
+        body,
       });
       setFeedbackSuccess(
         `Order ${res.order?.orderNumber} transitioned to ${nextStatus.toUpperCase()}.`
@@ -224,6 +322,7 @@ export const SalesOrdersModuleView: React.FC = () => {
       setConfirmCancelOrderId(null);
       if (detailOrder?.id === orderId) {
         setDetailOrder(res.order);
+        setDetailWarehouseId('');
       }
     } catch (err: any) {
       setFeedbackError(err.message || 'Failed to update order status.');
@@ -253,6 +352,38 @@ export const SalesOrdersModuleView: React.FC = () => {
 
   const getOrderLines = (orderId: number) =>
     orderItems.filter((item: any) => item.orderId === orderId);
+
+  const openOrderDetail = (ord: any) => {
+    setDetailOrder(ord);
+    setDetailWarehouseId('');
+    setConfirmCancelOrderId(null);
+    setFeedbackError(null);
+  };
+
+  const detailFulfillmentCheck = useMemo(() => {
+    if (!detailOrder) return null;
+    return evaluateWarehouseOrderFulfillment(
+      getOrderLines(detailOrder.id),
+      detailWarehouseId,
+      warehouses,
+      warehouseStock,
+      products,
+      allowNegativeStock
+    );
+  }, [detailOrder, detailWarehouseId, orderItems, warehouses, warehouseStock, products, allowNegativeStock]);
+
+  const recordedDetailWarehouse = useMemo(() => {
+    if (!detailOrder?.stockDeducted) return null;
+    const outTx = inventoryTransactions.find(
+      (tx) =>
+        tx.referenceType === 'sales_order' &&
+        String(tx.referenceId) === String(detailOrder.id) &&
+        tx.type === 'out' &&
+        tx.warehouseId
+    );
+    if (!outTx?.warehouseId) return null;
+    return warehouses.find((w) => w.id === outTx.warehouseId) || null;
+  }, [detailOrder, inventoryTransactions, warehouses]);
 
   const parseStatusHistory = (order: any) => {
     try {
@@ -480,7 +611,7 @@ export const SalesOrdersModuleView: React.FC = () => {
                       <td className="py-3.5 px-4 text-right">
                         <div className="inline-flex items-center gap-1.5">
                           <button
-                            onClick={() => setDetailOrder(ord)}
+                            onClick={() => openOrderDetail(ord)}
                             className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 text-[11px] cursor-pointer"
                           >
                             <Eye className="w-3 h-3" />
@@ -565,14 +696,93 @@ export const SalesOrdersModuleView: React.FC = () => {
                   </label>
                   <select
                     value={initialStatus}
-                    onChange={(e) => setInitialStatus(e.target.value as any)}
+                    onChange={(e) => {
+                      const next = e.target.value as 'draft' | 'confirmed';
+                      setInitialStatus(next);
+                      if (next === 'draft') {
+                        setSelectedWarehouseId('');
+                      }
+                    }}
                     className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
                   >
                     <option value="confirmed">Confirmed (Deduct Stock Immediately)</option>
-                    <option value="draft">Draft (Reserve Later)</option>
+                    <option value="draft">Draft (Allocate Warehouse Later)</option>
                   </select>
                 </div>
               </div>
+
+              {feedbackError && (
+                <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-600 dark:text-rose-300 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{feedbackError}</span>
+                </div>
+              )}
+
+              {/* Fulfillment Warehouse Selector / Notice */}
+              {builderFulfillmentCheck.hasCatalogProducts && initialStatus === 'draft' && (
+                <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 text-xs text-slate-600 dark:text-slate-300 flex items-start gap-2">
+                  <Warehouse className="w-4 h-4 text-indigo-500 mt-0.5 shrink-0" />
+                  <span>
+                    Draft orders remain unallocated and do not deduct warehouse stock. You will select an active fulfillment warehouse when confirming this draft.
+                  </span>
+                </div>
+              )}
+
+              {builderFulfillmentCheck.hasCatalogProducts &&
+                initialStatus === 'confirmed' &&
+                builderFulfillmentCheck.requiresWarehouseSelection && (
+                  <div className="p-3.5 rounded-xl border border-indigo-500/30 bg-indigo-500/5 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <label className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                        <Warehouse className="w-3.5 h-3.5 text-indigo-500" />
+                        Fulfillment Warehouse *
+                      </label>
+                      <span className="text-[11px] font-mono text-slate-500">
+                        Single active warehouse per order (split allocation not supported)
+                      </span>
+                    </div>
+
+                    <select
+                      value={selectedWarehouseId}
+                      onChange={(e) => setSelectedWarehouseId(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+                    >
+                      <option value="">-- Select Active Fulfillment Warehouse --</option>
+                      {activeWarehouses.map((w) => (
+                        <option key={w.id} value={w.id}>
+                          {w.name} ({w.code}){w.location ? ` · ${w.location}` : ''}
+                        </option>
+                      ))}
+                    </select>
+
+                    {builderFulfillmentCheck.lines.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] font-mono">
+                        {builderFulfillmentCheck.lines.map((ln) => (
+                          <div
+                            key={ln.productId}
+                            className={`px-2.5 py-1.5 rounded border flex items-center justify-between ${
+                              ln.sufficient
+                                ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                                : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                            }`}
+                          >
+                            <span className="truncate mr-2">{ln.productName}</span>
+                            <span>
+                              Avail: {ln.warehouseAvailable} / Req: {ln.requestedQuantity}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {!builderFulfillmentCheck.eligible && builderFulfillmentCheck.error && (
+                      <p className="text-[11px] text-rose-600 dark:text-rose-300 flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span>{builderFulfillmentCheck.error}</span>
+                      </p>
+                    )}
+                  </div>
+                )}
 
               {/* Line Items Table */}
               <div className="space-y-2">
@@ -613,9 +823,9 @@ export const SalesOrdersModuleView: React.FC = () => {
                               className="w-full px-2 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
                             >
                               <option value="">Custom Item</option>
-                              {products.map((p: any) => (
+                              {activeProducts.map((p) => (
                                 <option key={p.id} value={p.id}>
-                                  {p.name} (Stock: {p.stockQuantity})
+                                  {p.name} (Avail: {(Number(p.stockQuantity) || 0) - (Number(p.reservedQuantity) || 0)})
                                 </option>
                               ))}
                             </select>
@@ -763,8 +973,13 @@ export const SalesOrdersModuleView: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  disabled={submitting}
-                  className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium cursor-pointer"
+                  disabled={
+                    submitting ||
+                    (initialStatus === 'confirmed' &&
+                      builderFulfillmentCheck.hasCatalogProducts &&
+                      !builderFulfillmentCheck.eligible)
+                  }
+                  className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium cursor-pointer"
                 >
                   {submitting ? 'Creating Order...' : 'Create Sales Order'}
                 </button>
@@ -786,11 +1001,83 @@ export const SalesOrdersModuleView: React.FC = () => {
                 <h3 className="text-lg font-semibold text-slate-900 dark:text-white font-mono">
                   {detailOrder.orderNumber} — {detailOrder.customerName}
                 </h3>
+                {recordedDetailWarehouse && (
+                  <div className="mt-1 inline-flex items-center gap-1.5 text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
+                    <Warehouse className="w-3.5 h-3.5" />
+                    Fulfilled from: {recordedDetailWarehouse.name} ({recordedDetailWarehouse.code})
+                  </div>
+                )}
               </div>
               <button onClick={() => setDetailOrder(null)} className="text-slate-400">
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {feedbackError && (
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-600 dark:text-rose-300 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{feedbackError}</span>
+              </div>
+            )}
+
+            {/* Warehouse Selection for Unfulfilled Draft Confirmation */}
+            {canEdit &&
+              !detailOrder.stockDeducted &&
+              detailOrder.status !== 'cancelled' &&
+              detailFulfillmentCheck?.hasCatalogProducts &&
+              detailFulfillmentCheck.requiresWarehouseSelection && (
+                <div className="p-3.5 rounded-xl border border-indigo-500/30 bg-indigo-500/5 space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <label className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                      <Warehouse className="w-3.5 h-3.5 text-indigo-500" />
+                      Fulfillment Warehouse Required to Confirm *
+                    </label>
+                    <span className="text-[11px] font-mono text-slate-500">
+                      Single active warehouse per order (split allocation not supported)
+                    </span>
+                  </div>
+
+                  <select
+                    value={detailWarehouseId}
+                    onChange={(e) => setDetailWarehouseId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+                  >
+                    <option value="">-- Select Active Fulfillment Warehouse --</option>
+                    {activeWarehouses.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name} ({w.code}){w.location ? ` · ${w.location}` : ''}
+                      </option>
+                    ))}
+                  </select>
+
+                  {detailFulfillmentCheck.lines.length > 0 && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] font-mono">
+                      {detailFulfillmentCheck.lines.map((ln) => (
+                        <div
+                          key={ln.productId}
+                          className={`px-2.5 py-1.5 rounded border flex items-center justify-between ${
+                            ln.sufficient
+                              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                              : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                          }`}
+                        >
+                          <span className="truncate mr-2">{ln.productName}</span>
+                          <span>
+                            Avail: {ln.warehouseAvailable} / Req: {ln.requestedQuantity}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {!detailFulfillmentCheck.eligible && detailFulfillmentCheck.error && (
+                    <p className="text-[11px] text-rose-600 dark:text-rose-300 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>{detailFulfillmentCheck.error}</span>
+                    </p>
+                  )}
+                </div>
+              )}
 
             {/* State Transition Controls */}
             {canEdit && (
@@ -803,16 +1090,23 @@ export const SalesOrdersModuleView: React.FC = () => {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {(['draft', 'confirmed', 'processing', 'completed'] as const).map((st) => (
-                    <button
-                      key={st}
-                      disabled={detailOrder.status === st}
-                      onClick={() => handleOrderStatusTransition(detailOrder.id, st)}
-                      className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-[11px] font-mono uppercase hover:bg-indigo-600 hover:text-white disabled:opacity-40 cursor-pointer"
-                    >
-                      Mark {st}
-                    </button>
-                  ))}
+                  {(['draft', 'confirmed', 'processing', 'completed'] as const).map((st) => {
+                    const needsWhConfirmation =
+                      !detailOrder.stockDeducted &&
+                      ['confirmed', 'processing', 'completed'].includes(st) &&
+                      Boolean(detailFulfillmentCheck?.hasCatalogProducts) &&
+                      !Boolean(detailFulfillmentCheck?.eligible);
+                    return (
+                      <button
+                        key={st}
+                        disabled={detailOrder.status === st || detailOrder.status === 'cancelled' || needsWhConfirmation}
+                        onClick={() => handleOrderStatusTransition(detailOrder.id, st)}
+                        className="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 text-[11px] font-mono uppercase hover:bg-indigo-600 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                      >
+                        Mark {st}
+                      </button>
+                    );
+                  })}
 
                   {detailOrder.status !== 'cancelled' && (
                     <>

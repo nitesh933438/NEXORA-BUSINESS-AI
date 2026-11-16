@@ -66,6 +66,7 @@ import { AppSecurityError, validateOrganizationInput, validateOrgSettingsInput, 
 import { logSecurityEvent } from '../lib/securityLogger.ts';
 import { isDevRoleSimulationEnabled } from '../middleware/auth.ts';
 import { ensureDefaultSaaSPlansSeeded } from './phase8BillingWorkflows.ts';
+import { upsertProductWorkflow } from './phase3Workflows.ts';
 
 export type RoleType = 'owner' | 'admin' | 'manager' | 'employee';
 
@@ -390,6 +391,175 @@ export async function getUserOrganizations(userId: number) {
   }
 }
 
+async function verifyMembershipAndEffectiveRole(
+  userId: number,
+  organizationId: number,
+  devRequestedRoleSimulation?: string
+): Promise<
+  | {
+      allowed: false;
+      statusCode: number;
+      reason: string;
+    }
+  | {
+      allowed: true;
+      userRecord: typeof users.$inferSelect;
+      effectiveRole: RoleType;
+      actualRole: RoleType;
+    }
+> {
+  const [userRecord] = await db
+    .select()
+    .from(users)
+    .where(eq(users.id, userId));
+
+  if (!userRecord) {
+    return {
+      allowed: false,
+      statusCode: 401,
+      reason: 'Authenticated user record does not exist.',
+    };
+  }
+
+  // Phase 9 Security Hardening: Enforce User Suspension
+  if (userRecord.isSuspended) {
+    logSecurityEvent({
+      event: 'SUSPENDED_USER_ACCESS_BLOCKED',
+      actorUid: userRecord.uid,
+      actorEmail: userRecord.email,
+      organizationId,
+      details: `Access blocked for suspended user #${userId}: ${userRecord.suspendedReason || 'Administrative suspension'}`,
+    });
+    return {
+      allowed: false,
+      statusCode: 403,
+      reason: `Account suspended: ${userRecord.suspendedReason || 'Your user account has been suspended by platform administration.'}`,
+    };
+  }
+
+  // Phase 9 Security Hardening: Enforce Organization Suspension
+  const [orgRecord] = await db
+    .select()
+    .from(organizations)
+    .where(eq(organizations.id, organizationId));
+
+  if (!orgRecord) {
+    return {
+      allowed: false,
+      statusCode: 404,
+      reason: 'Organization does not exist.',
+    };
+  }
+
+  if (orgRecord.isSuspended) {
+    logSecurityEvent({
+      event: 'SUSPENDED_ORGANIZATION_ACCESS_BLOCKED',
+      actorUid: userRecord.uid,
+      actorEmail: userRecord.email,
+      organizationId,
+      details: `Access blocked to suspended organization #${organizationId}: ${orgRecord.suspendedReason || 'Administrative suspension'}`,
+    });
+    return {
+      allowed: false,
+      statusCode: 403,
+      reason: `Organization suspended: ${orgRecord.suspendedReason || 'This organization workspace has been suspended by platform administration.'}`,
+    };
+  }
+
+  const memberships = await db
+    .select()
+    .from(organizationMemberships)
+    .where(
+      and(
+        eq(organizationMemberships.userId, userId),
+        eq(organizationMemberships.organizationId, organizationId)
+      )
+    );
+
+  if (memberships.length === 0) {
+    logSecurityEvent({
+      event: 'CROSS_TENANT_ACCESS_DENIED',
+      actorUid: userRecord.uid,
+      actorEmail: userRecord.email,
+      organizationId,
+      details: `User #${userId} attempted to access organization #${organizationId} without membership.`,
+    });
+    return {
+      allowed: false,
+      statusCode: 403,
+      reason: 'Cross-tenant access denied: User is not a member of this organization.',
+    };
+  }
+
+  const membership = memberships[0];
+
+  // Critical Security Requirement #6: Verify membership status is 'active'
+  if (membership.status !== 'active') {
+    logSecurityEvent({
+      event: 'INACTIVE_MEMBERSHIP_REJECTED',
+      actorUid: userRecord.uid,
+      actorEmail: userRecord.email,
+      organizationId,
+      details: `Rejected access for user #${userId} with membership status '${membership.status}'.`,
+    });
+    return {
+      allowed: false,
+      statusCode: 403,
+      reason: `Organization membership is '${membership.status}'. Active membership is required.`,
+    };
+  }
+
+  const actualRole = (membership.role as RoleType) || 'employee';
+  let effectiveRole: RoleType = actualRole;
+
+  // Critical Security Requirement #3, #4, #5:
+  // Never allow role elevation. Only allow downward role simulation when explicitly enabled in development.
+  if (devRequestedRoleSimulation) {
+    if (!isDevRoleSimulationEnabled()) {
+      logSecurityEvent({
+        event: 'ROLE_ELEVATION_ATTEMPT_BLOCKED',
+        actorUid: userRecord.uid,
+        actorEmail: userRecord.email,
+        organizationId,
+        details: `Rejected role simulation ('${devRequestedRoleSimulation}') outside development simulation mode.`,
+      });
+      return {
+        allowed: false,
+        statusCode: 403,
+        reason: 'Role simulation is disabled in this environment.',
+      };
+    }
+
+    const simRole = devRequestedRoleSimulation as RoleType;
+    const actualRank = ROLE_HIERARCHY[actualRole] || 1;
+    const requestedRank = ROLE_HIERARCHY[simRole] || 1;
+
+    if (requestedRank > actualRank) {
+      logSecurityEvent({
+        event: 'ROLE_ELEVATION_ATTEMPT_BLOCKED',
+        actorUid: userRecord.uid,
+        actorEmail: userRecord.email,
+        organizationId,
+        details: `Blocked attempt by '${actualRole}' to elevate to '${simRole}'.`,
+      });
+      return {
+        allowed: false,
+        statusCode: 403,
+        reason: `Privilege elevation denied: Role '${actualRole.toUpperCase()}' cannot elevate to '${simRole.toUpperCase()}'.`,
+      };
+    }
+
+    effectiveRole = simRole;
+  }
+
+  return {
+    allowed: true,
+    userRecord,
+    effectiveRole,
+    actualRole,
+  };
+}
+
 export async function verifyTenantAccess(
   userId: number,
   organizationId: number,
@@ -404,149 +574,16 @@ export async function verifyTenantAccess(
   reason?: string;
 }> {
   try {
-    const [userRecord] = await db
-      .select()
-      .from(users)
-      .where(eq(users.id, userId));
-
-    if (!userRecord) {
-      return {
-        allowed: false,
-        statusCode: 401,
-        reason: 'Authenticated user record does not exist.',
-      };
+    const authCtx = await verifyMembershipAndEffectiveRole(
+      userId,
+      organizationId,
+      devRequestedRoleSimulation
+    );
+    if (!authCtx.allowed) {
+      return authCtx;
     }
 
-    // Phase 9 Security Hardening: Enforce User Suspension
-    if (userRecord.isSuspended) {
-      logSecurityEvent({
-        event: 'SUSPENDED_USER_ACCESS_BLOCKED',
-        actorUid: userRecord.uid,
-        actorEmail: userRecord.email,
-        organizationId,
-        details: `Access blocked for suspended user #${userId}: ${userRecord.suspendedReason || 'Administrative suspension'}`,
-      });
-      return {
-        allowed: false,
-        statusCode: 403,
-        reason: `Account suspended: ${userRecord.suspendedReason || 'Your user account has been suspended by platform administration.'}`,
-      };
-    }
-
-    // Phase 9 Security Hardening: Enforce Organization Suspension
-    const [orgRecord] = await db
-      .select()
-      .from(organizations)
-      .where(eq(organizations.id, organizationId));
-
-    if (!orgRecord) {
-      return {
-        allowed: false,
-        statusCode: 404,
-        reason: 'Organization does not exist.',
-      };
-    }
-
-    if (orgRecord.isSuspended) {
-      logSecurityEvent({
-        event: 'SUSPENDED_ORGANIZATION_ACCESS_BLOCKED',
-        actorUid: userRecord.uid,
-        actorEmail: userRecord.email,
-        organizationId,
-        details: `Access blocked to suspended organization #${organizationId}: ${orgRecord.suspendedReason || 'Administrative suspension'}`,
-      });
-      return {
-        allowed: false,
-        statusCode: 403,
-        reason: `Organization suspended: ${orgRecord.suspendedReason || 'This organization workspace has been suspended by platform administration.'}`,
-      };
-    }
-
-    const memberships = await db
-      .select()
-      .from(organizationMemberships)
-      .where(
-        and(
-          eq(organizationMemberships.userId, userId),
-          eq(organizationMemberships.organizationId, organizationId)
-        )
-      );
-
-    if (memberships.length === 0) {
-      logSecurityEvent({
-        event: 'CROSS_TENANT_ACCESS_DENIED',
-        actorUid: userRecord.uid,
-        actorEmail: userRecord.email,
-        organizationId,
-        details: `User #${userId} attempted to access organization #${organizationId} without membership.`,
-      });
-      return {
-        allowed: false,
-        statusCode: 403,
-        reason: 'Cross-tenant access denied: User is not a member of this organization.',
-      };
-    }
-
-    const membership = memberships[0];
-
-    // Critical Security Requirement #6: Verify membership status is 'active'
-    if (membership.status !== 'active') {
-      logSecurityEvent({
-        event: 'INACTIVE_MEMBERSHIP_REJECTED',
-        actorUid: userRecord.uid,
-        actorEmail: userRecord.email,
-        organizationId,
-        details: `Rejected access for user #${userId} with membership status '${membership.status}'.`,
-      });
-      return {
-        allowed: false,
-        statusCode: 403,
-        reason: `Organization membership is '${membership.status}'. Active membership is required.`,
-      };
-    }
-
-    const actualRole = (membership.role as RoleType) || 'employee';
-    let effectiveRole: RoleType = actualRole;
-
-    // Critical Security Requirement #3, #4, #5:
-    // Never allow role elevation. Only allow downward role simulation when explicitly enabled in development.
-    if (devRequestedRoleSimulation) {
-      if (!isDevRoleSimulationEnabled()) {
-        logSecurityEvent({
-          event: 'ROLE_ELEVATION_ATTEMPT_BLOCKED',
-          actorUid: userRecord.uid,
-          actorEmail: userRecord.email,
-          organizationId,
-          details: `Rejected role simulation ('${devRequestedRoleSimulation}') outside development simulation mode.`,
-        });
-        return {
-          allowed: false,
-          statusCode: 403,
-          reason: 'Role simulation is disabled in this environment.',
-        };
-      }
-
-      const simRole = devRequestedRoleSimulation as RoleType;
-      const actualRank = ROLE_HIERARCHY[actualRole] || 1;
-      const requestedRank = ROLE_HIERARCHY[simRole] || 1;
-
-      if (requestedRank > actualRank) {
-        logSecurityEvent({
-          event: 'ROLE_ELEVATION_ATTEMPT_BLOCKED',
-          actorUid: userRecord.uid,
-          actorEmail: userRecord.email,
-          organizationId,
-          details: `Blocked attempt by '${actualRole}' to elevate to '${simRole}'.`,
-        });
-        return {
-          allowed: false,
-          statusCode: 403,
-          reason: `Privilege elevation denied: Role '${actualRole.toUpperCase()}' cannot elevate to '${simRole.toUpperCase()}'.`,
-        };
-      }
-
-      effectiveRole = simRole;
-    }
+    const { userRecord, effectiveRole, actualRole } = authCtx;
 
     // Production Safety: Ensure Super Admin functionality cannot be accessed by normal workspace owners or employees
     if (moduleKey === 'super-admin') {
@@ -617,6 +654,83 @@ export async function verifyTenantAccess(
   } catch (error) {
     console.error('Database query failed in verifyTenantAccess:', error);
     throw new Error('Authorization verification failed.', { cause: error });
+  }
+}
+
+/**
+ * Resolves the effective `canView` boolean map across all workspace modules in a single
+ * membership check + single `roles_permissions` query for AI tools, analytics, and multi-module routes.
+ */
+export async function resolveUserPermissionsMap(
+  userId: number,
+  organizationId: number,
+  moduleKeys: readonly string[],
+  devRequestedRoleSimulation?: string
+): Promise<{
+  allowed: boolean;
+  statusCode: number;
+  reason?: string;
+  role?: RoleType;
+  actualRole?: RoleType;
+  isSuperAdmin?: boolean;
+  moduleViewMap: Record<string, boolean>;
+}> {
+  try {
+    const authCtx = await verifyMembershipAndEffectiveRole(
+      userId,
+      organizationId,
+      devRequestedRoleSimulation
+    );
+    if (!authCtx.allowed) {
+      return {
+        allowed: false,
+        statusCode: authCtx.statusCode,
+        reason: authCtx.reason,
+        moduleViewMap: {},
+      };
+    }
+
+    const { userRecord, effectiveRole, actualRole } = authCtx;
+    const rows = await db
+      .select({
+        moduleKey: rolesPermissions.moduleKey,
+        canView: rolesPermissions.canView,
+      })
+      .from(rolesPermissions)
+      .where(
+        and(
+          eq(rolesPermissions.organizationId, organizationId),
+          eq(rolesPermissions.role, effectiveRole)
+        )
+      );
+
+    const rowMap = new Map<string, boolean>();
+    for (const r of rows) {
+      rowMap.set(r.moduleKey, r.canView === true);
+    }
+
+    const moduleViewMap: Record<string, boolean> = {};
+    for (const modKey of moduleKeys) {
+      if (modKey === 'super-admin') {
+        moduleViewMap[modKey] = Boolean(userRecord.isSuperAdmin);
+      } else if (rowMap.has(modKey)) {
+        moduleViewMap[modKey] = rowMap.get(modKey) === true;
+      } else {
+        moduleViewMap[modKey] = effectiveRole === 'owner';
+      }
+    }
+
+    return {
+      allowed: true,
+      statusCode: 200,
+      role: effectiveRole,
+      actualRole,
+      isSuperAdmin: Boolean(userRecord.isSuperAdmin),
+      moduleViewMap,
+    };
+  } catch (error) {
+    console.error('Database query failed in resolveUserPermissionsMap:', error);
+    throw new Error('Authorization permission map resolution failed.', { cause: error });
   }
 }
 
@@ -1053,11 +1167,33 @@ export async function createWorkspaceRecord(
 ) {
   const validated = validateRecordPayload(entityType, rawPayload) as Record<string, any>;
 
+  if (entityType === 'product') {
+    return await upsertProductWorkflow(organizationId, actorUserId, actorEmail, rawPayload);
+  }
+
   try {
     return await db.transaction(async (tx) => {
       let created: any = null;
 
       if (entityType === 'customer') {
+        const existingCustomer = await tx
+          .select({ id: customers.id })
+          .from(customers)
+          .where(
+            and(
+              eq(customers.organizationId, organizationId),
+              eq(customers.email, validated.email)
+            )
+          )
+          .limit(1);
+        if (existingCustomer.length > 0) {
+          throw new AppSecurityError(
+            409,
+            'DUPLICATE_CUSTOMER',
+            `A customer with email '${validated.email}' already exists in this organization.`
+          );
+        }
+
         const [row] = await tx
           .insert(customers)
           .values({
@@ -1085,30 +1221,6 @@ export async function createWorkspaceRecord(
           })
           .returning();
         created = row;
-      } else if (entityType === 'product') {
-        const [row] = await tx
-          .insert(products)
-          .values({
-            organizationId,
-            sku: validated.sku,
-            name: validated.name,
-            category: validated.category,
-            unitPrice: validated.unitPrice,
-            stockQuantity: validated.stockQuantity,
-            reorderLevel: validated.reorderLevel,
-          })
-          .returning();
-        created = row;
-
-        if (validated.stockQuantity > 0) {
-          await tx.insert(inventoryTransactions).values({
-            organizationId,
-            productId: row.id,
-            type: 'in',
-            quantity: validated.stockQuantity,
-            referenceNote: 'Initial SKU stock intake',
-          });
-        }
       } else if (entityType === 'order') {
         // Verify customerId belongs to the exact same organizationId
         if (validated.customerId !== null) {

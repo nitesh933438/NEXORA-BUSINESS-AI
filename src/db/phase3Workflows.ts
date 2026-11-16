@@ -37,6 +37,77 @@ function generatePhase3DocNumber(prefix: string): string {
   return `${prefix}-${ymd}-${rand}`;
 }
 
+function parseStrictInt(
+  value: unknown,
+  fieldName: string,
+  options?: { min?: number; allowEmptyDefault?: number }
+): number {
+  if (value === undefined || value === null || value === '') {
+    if (options?.allowEmptyDefault !== undefined) return options.allowEmptyDefault;
+    throw new AppSecurityError(400, 'INVALID_INTEGER', `${fieldName} is required.`);
+  }
+  if (typeof value === 'boolean') {
+    throw new AppSecurityError(400, 'INVALID_INTEGER', `${fieldName} must be a whole integer.`);
+  }
+  const normalized = typeof value === 'string' ? value.trim() : value;
+  if (normalized === '') {
+    if (options?.allowEmptyDefault !== undefined) return options.allowEmptyDefault;
+    throw new AppSecurityError(400, 'INVALID_INTEGER', `${fieldName} is required.`);
+  }
+  const parsed = Number(normalized);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) {
+    throw new AppSecurityError(
+      400,
+      'INVALID_INTEGER',
+      `${fieldName} must be a whole integer (decimals and non-numeric values are not allowed).`
+    );
+  }
+  if (options?.min !== undefined && parsed < options.min) {
+    throw new AppSecurityError(
+      400,
+      'INVALID_INTEGER',
+      `${fieldName} must be at least ${options.min}.`
+    );
+  }
+  return parsed;
+}
+
+function parseStrictTaxRate(value: unknown, fieldName = 'Tax rate'): number {
+  if (
+    value === undefined ||
+    value === null ||
+    typeof value === 'boolean' ||
+    (typeof value !== 'number' && typeof value !== 'string')
+  ) {
+    throw new AppSecurityError(400, 'INVALID_TAX_RATE', `${fieldName} must be between 0 and 100.`);
+  }
+  if (typeof value === 'string' && value.trim() === '') {
+    throw new AppSecurityError(400, 'INVALID_TAX_RATE', `${fieldName} must be between 0 and 100.`);
+  }
+  const num = typeof value === 'number' ? value : Number(value.trim());
+  if (!Number.isFinite(num) || num < 0 || num > 100) {
+    throw new AppSecurityError(400, 'INVALID_TAX_RATE', `${fieldName} must be between 0 and 100.`);
+  }
+  return num;
+}
+
+function sanitizeProductImageUrl(rawUrl: unknown, organizationId: number): string | null {
+  const clean = sanitizeText(rawUrl, 500);
+  if (!clean) return null;
+  if (/^https?:\/\//i.test(clean)) {
+    return clean;
+  }
+  const storageMatch = clean.match(/^\/api\/organizations\/(\d+)\/storage\/download\/(\d+)$/);
+  if (storageMatch && Number(storageMatch[1]) === organizationId) {
+    return clean;
+  }
+  throw new AppSecurityError(
+    400,
+    'INVALID_IMAGE_URL',
+    'Product image URL must be an http(s) URL or a valid storage download reference for this organization.'
+  );
+}
+
 // ============================================================================
 // MODULE 1: ADVANCED INVENTORY & MULTI-WAREHOUSE MANAGEMENT
 // ============================================================================
@@ -48,6 +119,14 @@ export async function upsertProductWorkflow(
   payload: Record<string, any>,
   productId?: number
 ) {
+  if (payload.organizationId !== undefined || payload.organization_id !== undefined) {
+    throw new AppSecurityError(
+      400,
+      'TENANT_OVERRIDE_FORBIDDEN',
+      'Client payload must not specify organizationId.'
+    );
+  }
+
   const name = sanitizeText(payload.name, 160);
   if (name.length < 2) {
     throw new AppSecurityError(
@@ -61,11 +140,15 @@ export async function upsertProductWorkflow(
     payload.sku || `SKU-${Math.floor(10000 + Math.random() * 90000)}`,
     64
   ).toUpperCase();
+  if (!sku) {
+    throw new AppSecurityError(400, 'INVALID_PRODUCT_SKU', 'A valid product SKU is required.');
+  }
 
   const barcode = sanitizeText(payload.barcode, 80) || null;
   const category = sanitizeText(payload.category || 'General', 80);
   const description = sanitizeText(payload.description, 1000) || null;
-  const imageUrl = sanitizeText(payload.imageUrl, 500) || null;
+  const imageUrl =
+    payload.imageUrl !== undefined ? sanitizeProductImageUrl(payload.imageUrl, organizationId) : null;
   const purchasePrice = validatePositiveAmount(
     payload.purchasePrice ?? 0,
     'Purchase price',
@@ -73,14 +156,35 @@ export async function upsertProductWorkflow(
   );
   const unitPrice = validatePositiveAmount(payload.unitPrice ?? 0, 'Selling price', true);
 
-  const taxRateNum = Number(payload.taxRate ?? 0);
-  if (Number.isNaN(taxRateNum) || taxRateNum < 0 || taxRateNum > 100) {
-    throw new AppSecurityError(400, 'INVALID_TAX_RATE', 'Tax rate must be between 0 and 100.');
-  }
+  const taxRateNum = parseStrictTaxRate(payload.taxRate ?? 0, 'Tax rate');
   const taxRate = taxRateNum.toFixed(2);
 
-  const reorderLevel = Math.max(0, Math.floor(Number(payload.reorderLevel ?? 10) || 0));
-  const reservedQuantity = Math.max(0, Math.floor(Number(payload.reservedQuantity ?? 0) || 0));
+  const reorderLevel = parseStrictInt(payload.reorderLevel, 'Reorder level', {
+    min: 0,
+    allowEmptyDefault: 10,
+  });
+
+  if (payload.reservedQuantity !== undefined || payload.reserved_quantity !== undefined) {
+    const rawRes =
+      payload.reservedQuantity !== undefined ? payload.reservedQuantity : payload.reserved_quantity;
+    if (productId) {
+      throw new AppSecurityError(
+        400,
+        'PROTECTED_FIELD_MODIFICATION',
+        'reservedQuantity cannot be modified directly on product update. Use the stock reservation movement workflow.'
+      );
+    }
+    const isExplicitZero =
+      (typeof rawRes === 'number' && rawRes === 0) ||
+      (typeof rawRes === 'string' && /^\s*0+\s*$/.test(rawRes));
+    if (!isExplicitZero) {
+      throw new AppSecurityError(
+        400,
+        'PROTECTED_FIELD_MODIFICATION',
+        'reservedQuantity cannot be set arbitrarily on product creation. Use the stock reservation movement workflow.'
+      );
+    }
+  }
   const isArchived = Boolean(payload.isArchived);
 
   return await db.transaction(async (tx) => {
@@ -118,8 +222,6 @@ export async function upsertProductWorkflow(
       }
 
       const existing = existingRows[0];
-      const nextReserved =
-        payload.reservedQuantity !== undefined ? reservedQuantity : existing.reservedQuantity;
 
       const [updated] = await tx
         .update(products)
@@ -134,7 +236,6 @@ export async function upsertProductWorkflow(
             payload.purchasePrice !== undefined ? purchasePrice : existing.purchasePrice,
           unitPrice,
           taxRate: payload.taxRate !== undefined ? taxRate : existing.taxRate,
-          reservedQuantity: nextReserved,
           reorderLevel: payload.reorderLevel !== undefined ? reorderLevel : existing.reorderLevel,
           isArchived: payload.isArchived !== undefined ? isArchived : existing.isArchived,
           updatedAt: new Date(),
@@ -170,8 +271,10 @@ export async function upsertProductWorkflow(
         .from(organizations)
         .where(eq(organizations.id, organizationId));
 
-      const initialStock = Math.floor(Number(payload.stockQuantity ?? 0));
-      if (Number.isNaN(initialStock) || (!orgRow?.allowNegativeStock && initialStock < 0)) {
+      const initialStock = parseStrictInt(payload.stockQuantity, 'Initial stock quantity', {
+        allowEmptyDefault: 0,
+      });
+      if (!orgRow?.allowNegativeStock && initialStock < 0) {
         throw new AppSecurityError(
           400,
           'INVALID_STOCK_QUANTITY',
@@ -183,7 +286,7 @@ export async function upsertProductWorkflow(
         payload.warehouseId !== undefined &&
         payload.warehouseId !== null &&
         payload.warehouseId !== ''
-          ? Number(payload.warehouseId)
+          ? parseStrictInt(payload.warehouseId, 'Warehouse ID', { min: 1 })
           : null;
 
       if (warehouseId !== null) {
@@ -196,6 +299,13 @@ export async function upsertProductWorkflow(
             403,
             'CROSS_TENANT_REFERENCE',
             'Warehouse does not belong to this organization.'
+          );
+        }
+        if (whRows[0].status !== 'active') {
+          throw new AppSecurityError(
+            400,
+            'WAREHOUSE_INACTIVE',
+            `Warehouse '${whRows[0].name}' (${whRows[0].code}) is not active and cannot receive opening stock.`
           );
         }
       }
@@ -214,7 +324,7 @@ export async function upsertProductWorkflow(
           unitPrice,
           taxRate,
           stockQuantity: initialStock,
-          reservedQuantity,
+          reservedQuantity: 0,
           reorderLevel,
           isArchived: false,
         })
@@ -259,6 +369,7 @@ export async function upsertProductWorkflow(
           purchasePrice,
           unitPrice,
           stockQuantity: initialStock,
+          warehouseId,
         }),
       });
 
@@ -296,7 +407,7 @@ export async function adjustProductStockWorkflow(
     payload.warehouseId !== undefined &&
     payload.warehouseId !== null &&
     payload.warehouseId !== ''
-      ? Number(payload.warehouseId)
+      ? parseStrictInt(payload.warehouseId, 'Warehouse ID', { min: 1 })
       : null;
 
   return await db.transaction(async (tx) => {
@@ -321,6 +432,13 @@ export async function adjustProductStockWorkflow(
     }
 
     const prod = prodRows[0];
+    if (prod.isArchived) {
+      throw new AppSecurityError(
+        400,
+        'PRODUCT_ARCHIVED',
+        `Product '${prod.name}' (${prod.sku}) is archived and cannot be adjusted.`
+      );
+    }
 
     const [orgRow] = await tx
       .select({ allowNegativeStock: organizations.allowNegativeStock })
@@ -328,6 +446,7 @@ export async function adjustProductStockWorkflow(
       .where(eq(organizations.id, organizationId));
     const allowNegativeStock = Boolean(orgRow?.allowNegativeStock);
 
+    let targetWarehouse: typeof warehouses.$inferSelect | null = null;
     if (warehouseId !== null) {
       const whRows = await tx
         .select()
@@ -340,27 +459,135 @@ export async function adjustProductStockWorkflow(
           'Warehouse does not belong to this organization.'
         );
       }
+      targetWarehouse = whRows[0];
+      if (targetWarehouse.status !== 'active') {
+        throw new AppSecurityError(
+          400,
+          'WAREHOUSE_INACTIVE',
+          `Warehouse '${targetWarehouse.name}' (${targetWarehouse.code}) is ${targetWarehouse.status} and cannot process stock movements.`
+        );
+      }
+
+      await tx.execute(
+        sql`SELECT id FROM warehouse_stock WHERE organization_id = ${organizationId} AND warehouse_id = ${warehouseId} AND product_id = ${prod.id} FOR UPDATE`
+      );
     }
 
-    // Handle reservation changes if requested
+    // Handle reservation changes if requested (both warehouse-level & product-level)
     if (rawType === 'reserve' || rawType === 'release_reserve') {
-      const qty = Math.floor(Number(payload.quantity ?? 0));
-      if (Number.isNaN(qty) || qty <= 0) {
-        throw new AppSecurityError(400, 'INVALID_QUANTITY', 'Quantity must be a positive integer.');
+      const qty = parseStrictInt(payload.quantity, 'Quantity', { min: 1 });
+
+      if (warehouseId !== null) {
+        const existingWhRows = await tx
+          .select()
+          .from(warehouseStock)
+          .where(
+            and(
+              eq(warehouseStock.organizationId, organizationId),
+              eq(warehouseStock.warehouseId, warehouseId),
+              eq(warehouseStock.productId, prod.id)
+            )
+          );
+        const existingWh = existingWhRows[0] || null;
+        const currentWhQty = existingWh?.quantity ?? 0;
+        const currentWhReserved = existingWh?.reservedQuantity ?? 0;
+        const currentWhAvailable = currentWhQty - currentWhReserved;
+
+        if (rawType === 'reserve') {
+          if (!allowNegativeStock && currentWhAvailable < qty) {
+            throw new AppSecurityError(
+              400,
+              'INSUFFICIENT_AVAILABLE_STOCK',
+              `Cannot reserve ${qty} units in '${targetWarehouse?.name}'; only ${currentWhAvailable} available in this warehouse.`
+            );
+          }
+          if (!allowNegativeStock && prod.stockQuantity - (prod.reservedQuantity + qty) < 0) {
+            throw new AppSecurityError(
+              400,
+              'INSUFFICIENT_AVAILABLE_STOCK',
+              `Cannot reserve ${qty} units of '${prod.name}'; only ${prod.stockQuantity - prod.reservedQuantity} total available.`
+            );
+          }
+
+          if (existingWh) {
+            await tx
+              .update(warehouseStock)
+              .set({ reservedQuantity: currentWhReserved + qty, updatedAt: new Date() })
+              .where(eq(warehouseStock.id, existingWh.id));
+          } else {
+            await tx.insert(warehouseStock).values({
+              organizationId,
+              warehouseId,
+              productId: prod.id,
+              quantity: 0,
+              reservedQuantity: qty,
+            });
+          }
+        } else {
+          if (currentWhReserved < qty) {
+            throw new AppSecurityError(
+              400,
+              'INVALID_RESERVATION_RELEASE',
+              `Cannot release ${qty} reserved units in '${targetWarehouse?.name}'; only ${currentWhReserved} reserved in this warehouse.`
+            );
+          }
+          if (prod.reservedQuantity < qty) {
+            throw new AppSecurityError(
+              400,
+              'INVALID_RESERVATION_RELEASE',
+              `Cannot release ${qty} reserved units of '${prod.name}'; only ${prod.reservedQuantity} reserved.`
+            );
+          }
+          await tx
+            .update(warehouseStock)
+            .set({ reservedQuantity: currentWhReserved - qty, updatedAt: new Date() })
+            .where(eq(warehouseStock.id, existingWh!.id));
+        }
+      } else {
+        // Central / unallocated reservation: verify unallocated balance so warehouse-bound stock isn't double-reserved
+        const allWhRows = await tx
+          .select()
+          .from(warehouseStock)
+          .where(
+            and(
+              eq(warehouseStock.organizationId, organizationId),
+              eq(warehouseStock.productId, prod.id)
+            )
+          );
+        const allocatedQty = allWhRows.reduce((s, r) => s + (r.quantity || 0), 0);
+        const allocatedReserved = allWhRows.reduce((s, r) => s + (r.reservedQuantity || 0), 0);
+        const unallocatedQty = prod.stockQuantity - allocatedQty;
+        const unallocatedReserved = Math.max(0, prod.reservedQuantity - allocatedReserved);
+        const unallocatedAvailable = unallocatedQty - unallocatedReserved;
+
+        if (rawType === 'reserve') {
+          if (!allowNegativeStock && unallocatedAvailable < qty) {
+            throw new AppSecurityError(
+              400,
+              'INSUFFICIENT_AVAILABLE_STOCK',
+              `Cannot reserve ${qty} units in Central/Unallocated inventory; only ${unallocatedAvailable} unallocated units available.`
+            );
+          }
+          if (!allowNegativeStock && prod.stockQuantity - (prod.reservedQuantity + qty) < 0) {
+            throw new AppSecurityError(
+              400,
+              'INSUFFICIENT_AVAILABLE_STOCK',
+              `Cannot reserve ${qty} units of '${prod.name}'; only ${prod.stockQuantity - prod.reservedQuantity} available.`
+            );
+          }
+        } else {
+          if (unallocatedReserved < qty || prod.reservedQuantity < qty) {
+            throw new AppSecurityError(
+              400,
+              'INVALID_RESERVATION_RELEASE',
+              `Cannot release ${qty} unallocated reserved units; only ${Math.min(unallocatedReserved, prod.reservedQuantity)} unallocated units reserved.`
+            );
+          }
+        }
       }
 
       const nextReserved =
-        rawType === 'reserve'
-          ? prod.reservedQuantity + qty
-          : Math.max(0, prod.reservedQuantity - qty);
-
-      if (rawType === 'reserve' && !allowNegativeStock && prod.stockQuantity - nextReserved < 0) {
-        throw new AppSecurityError(
-          400,
-          'INSUFFICIENT_AVAILABLE_STOCK',
-          `Cannot reserve ${qty} units of '${prod.name}'; only ${prod.stockQuantity - prod.reservedQuantity} available.`
-        );
-      }
+        rawType === 'reserve' ? prod.reservedQuantity + qty : prod.reservedQuantity - qty;
 
       const [updatedProd] = await tx
         .update(products)
@@ -388,42 +615,46 @@ export async function adjustProductStockWorkflow(
         })
         .returning();
 
+      await tx.insert(auditLogs).values({
+        organizationId,
+        actorUserId,
+        actorEmail,
+        action:
+          rawType === 'reserve'
+            ? 'INVENTORY_STOCK_RESERVED'
+            : 'INVENTORY_RESERVATION_RELEASED',
+        entityType: 'product',
+        entityId: String(prod.id),
+        metadataJson: JSON.stringify({
+          sku: prod.sku,
+          quantity: qty,
+          previousReserved: prod.reservedQuantity,
+          newReserved: nextReserved,
+          warehouseId,
+          reason,
+        }),
+      });
+
       return { product: updatedProd, transaction: txRecord };
     }
 
     // Standard stock-in, stock-out, or delta/target adjustment
     let delta = 0;
     if (rawType === 'in') {
-      const qty = Math.floor(Number(payload.quantity ?? 0));
-      if (Number.isNaN(qty) || qty <= 0) {
-        throw new AppSecurityError(
-          400,
-          'INVALID_QUANTITY',
-          'Stock-in quantity must be a positive whole number.'
-        );
-      }
-      delta = qty;
+      delta = parseStrictInt(payload.quantity, 'Stock-in quantity', { min: 1 });
     } else if (rawType === 'out') {
-      const qty = Math.floor(Number(payload.quantity ?? 0));
-      if (Number.isNaN(qty) || qty <= 0) {
-        throw new AppSecurityError(
-          400,
-          'INVALID_QUANTITY',
-          'Stock-out quantity must be a positive whole number.'
-        );
-      }
-      delta = -qty;
+      delta = -parseStrictInt(payload.quantity, 'Stock-out quantity', { min: 1 });
     } else {
-      // 'adjustment': supports either quantityDelta (signed integer) or newStockQuantity
-      if (payload.newStockQuantity !== undefined && payload.newStockQuantity !== null) {
-        const target = Math.floor(Number(payload.newStockQuantity));
-        if (Number.isNaN(target)) {
-          throw new AppSecurityError(400, 'INVALID_QUANTITY', 'Invalid target stock quantity.');
-        }
+      // 'adjustment': supports either newStockQuantity (integer) or quantityDelta (non-zero integer)
+      if (payload.newStockQuantity !== undefined && payload.newStockQuantity !== null && payload.newStockQuantity !== '') {
+        const target = parseStrictInt(payload.newStockQuantity, 'Target stock quantity');
         delta = target - prod.stockQuantity;
       } else {
-        const rawDelta = Math.floor(Number(payload.quantityDelta ?? payload.quantity ?? 0));
-        if (Number.isNaN(rawDelta) || rawDelta === 0) {
+        const rawDelta = parseStrictInt(
+          payload.quantityDelta ?? payload.quantity,
+          'Stock adjustment delta'
+        );
+        if (rawDelta === 0) {
           throw new AppSecurityError(
             400,
             'INVALID_QUANTITY',
@@ -487,12 +718,14 @@ export async function adjustProductStockWorkflow(
         );
 
       const currentWhQty = existingWhStock[0]?.quantity ?? 0;
+      const currentWhReserved = existingWhStock[0]?.reservedQuantity ?? 0;
       const nextWhQty = currentWhQty + delta;
-      if (!allowNegativeStock && nextWhQty < 0) {
+      const nextWhAvailable = nextWhQty - currentWhReserved;
+      if (!allowNegativeStock && (nextWhQty < 0 || nextWhAvailable < 0)) {
         throw new AppSecurityError(
           400,
           'NEGATIVE_WAREHOUSE_STOCK',
-          `Insufficient stock in selected warehouse (current: ${currentWhQty}, change: ${delta}).`
+          `Insufficient available stock in selected warehouse (on hand: ${currentWhQty}, reserved: ${currentWhReserved}, change: ${delta}).`
         );
       }
 
@@ -583,18 +816,54 @@ export async function importProductsCsvWorkflow(
   }
 
   return await db.transaction(async (tx) => {
+    const [orgRow] = await tx
+      .select({ allowNegativeStock: organizations.allowNegativeStock })
+      .from(organizations)
+      .where(eq(organizations.id, organizationId));
+    const allowNegativeStock = Boolean(orgRow?.allowNegativeStock);
+
     const existing = await tx
       .select({ sku: products.sku })
       .from(products)
       .where(eq(products.organizationId, organizationId));
 
     const seenSkus = new Set(existing.map((p) => p.sku.toUpperCase()));
-    const imported: any[] = [];
     const skippedDuplicates: string[] = [];
     const validationErrors: string[] = [];
 
+    interface ValidatedImportRow {
+      sku: string;
+      barcode: string | null;
+      name: string;
+      category: string;
+      description: string | null;
+      purchasePrice: string;
+      unitPrice: string;
+      taxRate: string;
+      stockQuantity: number;
+      reorderLevel: number;
+    }
+
+    const validatedRows: ValidatedImportRow[] = [];
+
+    // Pass 1: Pre-validate EVERY row atomically before writing any DB inserts
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
+      if (!r || typeof r !== 'object' || Array.isArray(r)) {
+        validationErrors.push(`Row ${i + 1}: Invalid product object.`);
+        continue;
+      }
+      if (r.organizationId !== undefined || r.organization_id !== undefined) {
+        validationErrors.push(`Row ${i + 1}: Client payload must not specify organizationId.`);
+        continue;
+      }
+      if (r.reservedQuantity !== undefined || r.reserved_quantity !== undefined) {
+        validationErrors.push(
+          `Row ${i + 1}: reservedQuantity cannot be set via CSV import; use stock reservation workflows.`
+        );
+        continue;
+      }
+
       const name = sanitizeText(r.name, 160);
       const sku = sanitizeText(
         r.sku || `SKU-${Math.floor(10000 + Math.random() * 90000)}`,
@@ -602,7 +871,7 @@ export async function importProductsCsvWorkflow(
       ).toUpperCase();
 
       if (name.length < 2 || !sku) {
-        validationErrors.push(`Row ${i + 1}: Invalid product name or SKU.`);
+        validationErrors.push(`Row ${i + 1}: Invalid product name (min 2 chars) or SKU.`);
         continue;
       }
 
@@ -611,17 +880,29 @@ export async function importProductsCsvWorkflow(
         continue;
       }
 
-      const stockQuantity = Math.max(0, Math.floor(Number(r.stockQuantity ?? 0) || 0));
-      const reorderLevel = Math.max(0, Math.floor(Number(r.reorderLevel ?? 10) || 0));
-      const purchasePrice = validatePositiveAmount(r.purchasePrice ?? 0, 'Purchase price', true);
-      const unitPrice = validatePositiveAmount(r.unitPrice ?? 0, 'Selling price', true);
-      const taxRateNum = Math.min(100, Math.max(0, Number(r.taxRate ?? 0) || 0));
+      try {
+        const stockQuantity = parseStrictInt(r.stockQuantity, 'Stock quantity', {
+          allowEmptyDefault: 0,
+        });
+        if (!allowNegativeStock && stockQuantity < 0) {
+          throw new AppSecurityError(
+            400,
+            'INVALID_STOCK_QUANTITY',
+            'Stock quantity cannot be negative.'
+          );
+        }
 
-      seenSkus.add(sku);
-      const [created] = await tx
-        .insert(products)
-        .values({
-          organizationId,
+        const reorderLevel = parseStrictInt(r.reorderLevel, 'Reorder level', {
+          min: 0,
+          allowEmptyDefault: 10,
+        });
+        const purchasePrice = validatePositiveAmount(r.purchasePrice ?? 0, 'Purchase price', true);
+        const unitPrice = validatePositiveAmount(r.unitPrice ?? 0, 'Selling price', true);
+
+        const taxRateNum = parseStrictTaxRate(r.taxRate ?? 0, 'Tax rate');
+
+        seenSkus.add(sku);
+        validatedRows.push({
           sku,
           barcode: sanitizeText(r.barcode, 80) || null,
           name,
@@ -631,23 +912,54 @@ export async function importProductsCsvWorkflow(
           unitPrice,
           taxRate: taxRateNum.toFixed(2),
           stockQuantity,
-          reservedQuantity: 0,
           reorderLevel,
+        });
+      } catch (err: any) {
+        validationErrors.push(`Row ${i + 1} (${sku}): ${err?.message || 'Invalid product row.'}`);
+      }
+    }
+
+    if (validationErrors.length > 0) {
+      throw new AppSecurityError(
+        400,
+        'CSV_VALIDATION_FAILED',
+        `CSV import rejected (${validationErrors.length} error(s)): ${validationErrors[0]}`
+      );
+    }
+
+    // Pass 2: All rows validated cleanly — insert atomically
+    const imported: any[] = [];
+    for (const row of validatedRows) {
+      const [created] = await tx
+        .insert(products)
+        .values({
+          organizationId,
+          sku: row.sku,
+          barcode: row.barcode,
+          name: row.name,
+          category: row.category,
+          description: row.description,
+          purchasePrice: row.purchasePrice,
+          unitPrice: row.unitPrice,
+          taxRate: row.taxRate,
+          stockQuantity: row.stockQuantity,
+          reservedQuantity: 0,
+          reorderLevel: row.reorderLevel,
           isArchived: false,
         })
         .returning();
 
-      if (stockQuantity > 0) {
+      if (row.stockQuantity !== 0) {
         await tx.insert(inventoryTransactions).values({
           organizationId,
           productId: created.id,
-          type: 'in',
-          quantity: stockQuantity,
-          unitCost: purchasePrice,
+          type: row.stockQuantity > 0 ? 'in' : 'out',
+          quantity: Math.abs(row.stockQuantity),
+          unitCost: row.purchasePrice,
           reason: 'CSV Batch Import Opening Stock',
           referenceType: 'csv_import',
           referenceId: String(created.id),
-          referenceNote: `CSV Import (${sku})`,
+          referenceNote: `CSV Import (${row.sku})`,
           actorEmail,
         });
       }
@@ -673,7 +985,7 @@ export async function importProductsCsvWorkflow(
     return {
       importedCount: imported.length,
       skippedDuplicates,
-      validationErrors,
+      validationErrors: [],
       products: imported,
     };
   });
@@ -686,6 +998,14 @@ export async function upsertWarehouseWorkflow(
   payload: Record<string, any>,
   warehouseId?: number
 ) {
+  if (payload.organizationId !== undefined || payload.organization_id !== undefined) {
+    throw new AppSecurityError(
+      400,
+      'TENANT_OVERRIDE_FORBIDDEN',
+      'Client payload must not specify organizationId.'
+    );
+  }
+
   const name = sanitizeText(payload.name, 140);
   const location = sanitizeText(payload.location, 250);
   if (name.length < 2 || location.length < 2) {
@@ -700,19 +1020,64 @@ export async function upsertWarehouseWorkflow(
     payload.code || `WH-${Math.floor(100 + Math.random() * 900)}`,
     40
   ).toUpperCase();
+  if (!code) {
+    throw new AppSecurityError(400, 'INVALID_WAREHOUSE_CODE', 'Warehouse code is required.');
+  }
+
   const managerName = sanitizeText(payload.managerName, 120) || null;
-  const isDefault = Boolean(payload.isDefault);
-  const status = ['active', 'inactive'].includes(payload.status) ? payload.status : 'active';
+
+  let isDefault = false;
+  if (payload.isDefault !== undefined) {
+    if (typeof payload.isDefault !== 'boolean') {
+      throw new AppSecurityError(
+        400,
+        'INVALID_BOOLEAN',
+        'Parameter isDefault must be a boolean value.'
+      );
+    }
+    isDefault = payload.isDefault;
+  }
+
+  let status = 'active';
+  if (payload.status !== undefined && payload.status !== null && payload.status !== '') {
+    const normalizedStatus = sanitizeText(payload.status, 32).toLowerCase();
+    if (!['active', 'archived', 'inactive'].includes(normalizedStatus)) {
+      throw new AppSecurityError(
+        400,
+        'INVALID_WAREHOUSE_STATUS',
+        "Warehouse status must be 'active', 'archived', or 'inactive'."
+      );
+    }
+    status = normalizedStatus;
+  }
+
+  if (status !== 'active' && isDefault) {
+    throw new AppSecurityError(
+      400,
+      'DEFAULT_WAREHOUSE_ARCHIVE_FORBIDDEN',
+      'An archived or inactive warehouse cannot be set as the default warehouse.'
+    );
+  }
 
   return await db.transaction(async (tx) => {
-    if (isDefault) {
-      await tx
-        .update(warehouses)
-        .set({ isDefault: false })
-        .where(eq(warehouses.organizationId, organizationId));
+    const existingWithCode = await tx
+      .select()
+      .from(warehouses)
+      .where(and(eq(warehouses.organizationId, organizationId), eq(warehouses.code, code)));
+
+    const duplicate = existingWithCode.find((w) => w.id !== warehouseId);
+    if (duplicate) {
+      throw new AppSecurityError(
+        409,
+        'DUPLICATE_WAREHOUSE_CODE',
+        `A warehouse with code '${code}' (${duplicate.name}) already exists in this workspace.`
+      );
     }
 
     if (warehouseId) {
+      await tx.execute(
+        sql`SELECT id FROM warehouses WHERE id = ${warehouseId} AND organization_id = ${organizationId} FOR UPDATE`
+      );
       const existing = await tx
         .select()
         .from(warehouses)
@@ -721,21 +1086,94 @@ export async function upsertWarehouseWorkflow(
         throw new AppSecurityError(404, 'WAREHOUSE_NOT_FOUND', 'Warehouse not found.');
       }
 
+      const currentWh = existing[0];
+      const effectiveIsDefault =
+        payload.isDefault !== undefined ? isDefault : currentWh.isDefault;
+
+      if (status !== 'active') {
+        if (currentWh.isDefault || effectiveIsDefault) {
+          throw new AppSecurityError(
+            400,
+            'DEFAULT_WAREHOUSE_ARCHIVE_FORBIDDEN',
+            'Cannot archive or deactivate the default warehouse. Assign another active warehouse as the default first.'
+          );
+        }
+
+        const whStockRows = await tx
+          .select()
+          .from(warehouseStock)
+          .where(
+            and(
+              eq(warehouseStock.organizationId, organizationId),
+              eq(warehouseStock.warehouseId, warehouseId)
+            )
+          );
+
+        const nonZeroStock = whStockRows.find(
+          (ws) => (ws.quantity || 0) !== 0 || (ws.reservedQuantity || 0) !== 0
+        );
+        if (nonZeroStock) {
+          throw new AppSecurityError(
+            409,
+            'WAREHOUSE_NOT_EMPTY',
+            'Cannot archive or deactivate a warehouse while physical or reserved stock remains. Transfer or adjust stock to 0 first.'
+          );
+        }
+      }
+
+      if (effectiveIsDefault && status === 'active') {
+        await tx
+          .update(warehouses)
+          .set({ isDefault: false })
+          .where(eq(warehouses.organizationId, organizationId));
+      }
+
       const [updated] = await tx
         .update(warehouses)
         .set({
           code,
           name,
           location,
-          managerName,
-          isDefault,
+          managerName: payload.managerName !== undefined ? managerName : currentWh.managerName,
+          isDefault: effectiveIsDefault,
           status,
         })
         .where(eq(warehouses.id, warehouseId))
         .returning();
 
+      await tx.insert(auditLogs).values({
+        organizationId,
+        actorUserId,
+        actorEmail,
+        action: status !== 'active' && currentWh.status === 'active' ? 'WAREHOUSE_ARCHIVED' : 'WAREHOUSE_UPDATED',
+        entityType: 'warehouse',
+        entityId: String(warehouseId),
+        metadataJson: JSON.stringify({
+          code: updated.code,
+          name: updated.name,
+          location: updated.location,
+          status: updated.status,
+          isDefault: updated.isDefault,
+        }),
+      });
+
       return updated;
     } else {
+      if (status !== 'active') {
+        throw new AppSecurityError(
+          400,
+          'INVALID_WAREHOUSE_STATUS',
+          'New warehouses must be created in active status.'
+        );
+      }
+
+      if (isDefault) {
+        await tx
+          .update(warehouses)
+          .set({ isDefault: false })
+          .where(eq(warehouses.organizationId, organizationId));
+      }
+
       const [created] = await tx
         .insert(warehouses)
         .values({
@@ -756,7 +1194,7 @@ export async function upsertWarehouseWorkflow(
         action: 'WAREHOUSE_CREATED',
         entityType: 'warehouse',
         entityId: String(created.id),
-        metadataJson: JSON.stringify({ code, name, location }),
+        metadataJson: JSON.stringify({ code, name, location, isDefault, status }),
       });
 
       return created;
@@ -770,31 +1208,29 @@ export async function transferWarehouseStockWorkflow(
   actorEmail: string,
   payload: Record<string, any>
 ) {
-  const productId = Number(payload.productId);
-  const fromWarehouseId = Number(payload.fromWarehouseId);
-  const toWarehouseId = Number(payload.toWarehouseId);
-  const quantity = Math.floor(Number(payload.quantity ?? 0));
-  const reason = sanitizeText(payload.reason || 'Inter-warehouse stock transfer', 300);
+  const productId = parseStrictInt(payload.productId, 'Product ID', { min: 1 });
+  const fromWarehouseId = parseStrictInt(payload.fromWarehouseId, 'Source warehouse ID', { min: 1 });
+  const toWarehouseId = parseStrictInt(payload.toWarehouseId, 'Destination warehouse ID', { min: 1 });
+  const quantity = parseStrictInt(payload.quantity, 'Transfer quantity', { min: 1 });
 
-  if (!productId || !fromWarehouseId || !toWarehouseId) {
+  const reasonProvided = payload.reason !== undefined && payload.reason !== null;
+  const reason = sanitizeText(
+    reasonProvided ? payload.reason : 'Inter-warehouse stock transfer',
+    300
+  );
+  if (reason.length < 3) {
     throw new AppSecurityError(
       400,
-      'INVALID_TRANSFER_PARAMS',
-      'Product, source warehouse, and destination warehouse are required.'
+      'MANDATORY_REASON_REQUIRED',
+      'Transfer reason must be at least 3 characters.'
     );
   }
+
   if (fromWarehouseId === toWarehouseId) {
     throw new AppSecurityError(
       400,
       'SAME_WAREHOUSE_TRANSFER',
       'Source and destination warehouses must be different.'
-    );
-  }
-  if (Number.isNaN(quantity) || quantity <= 0) {
-    throw new AppSecurityError(
-      400,
-      'INVALID_TRANSFER_QUANTITY',
-      'Transfer quantity must be a positive whole number.'
     );
   }
 
@@ -809,6 +1245,13 @@ export async function transferWarehouseStockWorkflow(
       .where(and(eq(products.id, productId), eq(products.organizationId, organizationId)));
     if (!prod) {
       throw new AppSecurityError(404, 'PRODUCT_NOT_FOUND', 'Product not found in this organization.');
+    }
+    if (prod.isArchived) {
+      throw new AppSecurityError(
+        400,
+        'PRODUCT_ARCHIVED',
+        `Product '${prod.name}' (${prod.sku}) is archived and cannot be transferred.`
+      );
     }
 
     const whRows = await tx
@@ -833,11 +1276,30 @@ export async function transferWarehouseStockWorkflow(
       );
     }
 
+    if (fromWh.status !== 'active' || toWh.status !== 'active') {
+      throw new AppSecurityError(
+        400,
+        'WAREHOUSE_INACTIVE',
+        'Stock transfers require both source and destination warehouses to be active.'
+      );
+    }
+
     const [orgRow] = await tx
       .select({ allowNegativeStock: organizations.allowNegativeStock })
       .from(organizations)
       .where(eq(organizations.id, organizationId));
     const allowNegativeStock = Boolean(orgRow?.allowNegativeStock);
+
+    // Deterministic warehouse lock ordering to avoid deadlocks
+    const orderedWhIds =
+      fromWarehouseId < toWarehouseId
+        ? [fromWarehouseId, toWarehouseId]
+        : [toWarehouseId, fromWarehouseId];
+    for (const whId of orderedWhIds) {
+      await tx.execute(
+        sql`SELECT id FROM warehouse_stock WHERE organization_id = ${organizationId} AND warehouse_id = ${whId} AND product_id = ${productId} FOR UPDATE`
+      );
+    }
 
     const sourceStockRows = await tx
       .select()
@@ -851,11 +1313,14 @@ export async function transferWarehouseStockWorkflow(
       );
 
     const sourceQty = sourceStockRows[0]?.quantity ?? 0;
-    if (!allowNegativeStock && sourceQty < quantity) {
+    const sourceReserved = sourceStockRows[0]?.reservedQuantity ?? 0;
+    const sourceAvailable = sourceQty - sourceReserved;
+    const canExceedStock = allowNegativeStock && sourceReserved === 0;
+    if (!canExceedStock && sourceAvailable < quantity) {
       throw new AppSecurityError(
         400,
         'INSUFFICIENT_WAREHOUSE_STOCK',
-        `Insufficient stock in '${fromWh.name}' (${fromWh.code}): available ${sourceQty}, requested transfer ${quantity}.`
+        `Insufficient available unreserved stock in '${fromWh.name}' (${fromWh.code}): available ${sourceAvailable} (on hand: ${sourceQty}, reserved: ${sourceReserved}), requested transfer ${quantity}.`
       );
     }
 
@@ -937,6 +1402,7 @@ export async function transferWarehouseStockWorkflow(
 
     return {
       transaction: txRecord,
+      product: prod,
       fromWarehouse: fromWh,
       toWarehouse: toWh,
     };
@@ -1421,7 +1887,7 @@ export async function receivePurchaseOrderGoodsWorkflow(
       payload.warehouseId !== undefined &&
       payload.warehouseId !== null &&
       payload.warehouseId !== ''
-        ? Number(payload.warehouseId)
+        ? parseStrictInt(payload.warehouseId, 'Warehouse ID', { min: 1 })
         : po.warehouseId;
 
     if (warehouseId !== null) {
@@ -1436,15 +1902,25 @@ export async function receivePurchaseOrderGoodsWorkflow(
           'Warehouse does not belong to this organization.'
         );
       }
+      if (whRows[0].status !== 'active') {
+        throw new AppSecurityError(
+          400,
+          'WAREHOUSE_INACTIVE',
+          `Warehouse '${whRows[0].name}' is ${whRows[0].status} and cannot receive goods.`
+        );
+      }
     }
 
     // If payload.items is omitted or empty, receive all remaining quantities on the PO
     const requestedReceipts: Array<{ poItemId?: number; productId?: number; quantity: number }> =
       Array.isArray(payload.items) && payload.items.length > 0
-        ? payload.items.map((r: any) => ({
-            poItemId: r.poItemId ? Number(r.poItemId) : undefined,
-            productId: r.productId ? Number(r.productId) : undefined,
-            quantity: Math.floor(Number(r.receivedQuantity ?? r.quantity ?? 0)),
+        ? payload.items.map((r: any, idx: number) => ({
+            poItemId: r.poItemId ? parseStrictInt(r.poItemId, `Item #${idx + 1} poItemId`, { min: 1 }) : undefined,
+            productId: r.productId ? parseStrictInt(r.productId, `Item #${idx + 1} productId`, { min: 1 }) : undefined,
+            quantity: parseStrictInt(r.receivedQuantity ?? r.quantity, `Item #${idx + 1} received quantity`, {
+              min: 0,
+              allowEmptyDefault: 0,
+            }),
           }))
         : poItems
             .map((item) => ({
@@ -1545,6 +2021,9 @@ export async function receivePurchaseOrderGoodsWorkflow(
             .where(eq(products.id, prod.id));
 
           if (warehouseId !== null) {
+            await tx.execute(
+              sql`SELECT id FROM warehouse_stock WHERE organization_id = ${organizationId} AND warehouse_id = ${warehouseId} AND product_id = ${prod.id} FOR UPDATE`
+            );
             const whStockRows = await tx
               .select()
               .from(warehouseStock)
@@ -1704,6 +2183,10 @@ export async function createPurchaseReturnWorkflow(
   }
 
   return await db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT id FROM purchase_orders WHERE id = ${poId} AND organization_id = ${organizationId} FOR UPDATE`
+    );
+
     const poRows = await tx
       .select()
       .from(purchaseOrders)
@@ -1727,9 +2210,9 @@ export async function createPurchaseReturnWorkflow(
     const requestedReturns: Array<{ poItemId?: number; productId?: number; quantity: number }> =
       Array.isArray(payload.items) && payload.items.length > 0
         ? payload.items.map((r: any) => ({
-            poItemId: r.poItemId ? Number(r.poItemId) : undefined,
-            productId: r.productId ? Number(r.productId) : undefined,
-            quantity: Math.floor(Number(r.returnQuantity ?? r.quantity ?? 0)),
+            poItemId: r.poItemId ? parseStrictInt(r.poItemId, 'PO item ID', { min: 1 }) : undefined,
+            productId: r.productId ? parseStrictInt(r.productId, 'Product ID', { min: 1 }) : undefined,
+            quantity: parseStrictInt(r.returnQuantity ?? r.quantity, 'Return quantity', { min: 0 }),
           }))
         : [];
 
@@ -1740,6 +2223,48 @@ export async function createPurchaseReturnWorkflow(
         'INVALID_RETURN_ITEMS',
         'Specify at least one item and positive quantity to return.'
       );
+    }
+
+    // Resolve target warehouse cleanly from explicit payload or GRN history
+    let targetWarehouseId: number | null = null;
+    if (
+      payload.warehouseId !== undefined &&
+      payload.warehouseId !== null &&
+      payload.warehouseId !== ''
+    ) {
+      const explicitWhId = parseStrictInt(payload.warehouseId, 'Warehouse ID', { min: 1 });
+      const whRows = await tx
+        .select()
+        .from(warehouses)
+        .where(and(eq(warehouses.id, explicitWhId), eq(warehouses.organizationId, organizationId)));
+      if (whRows.length === 0) {
+        throw new AppSecurityError(
+          403,
+          'CROSS_TENANT_REFERENCE',
+          'Warehouse does not belong to this organization.'
+        );
+      }
+      targetWarehouseId = explicitWhId;
+    } else {
+      const grns = await tx
+        .select({ warehouseId: goodsReceipts.warehouseId })
+        .from(goodsReceipts)
+        .where(
+          and(
+            eq(goodsReceipts.purchaseOrderId, poId),
+            eq(goodsReceipts.organizationId, organizationId)
+          )
+        );
+      const distinctGrnWarehouses = Array.from(new Set(grns.map((g) => g.warehouseId ?? null)));
+      if (distinctGrnWarehouses.length > 1) {
+        throw new AppSecurityError(
+          400,
+          'WAREHOUSE_REQUIRED_FOR_RETURN',
+          'Goods for this Purchase Order were received across multiple warehouses. Select the warehouse from which stock is being returned.'
+        );
+      }
+      targetWarehouseId =
+        distinctGrnWarehouses.length === 1 ? distinctGrnWarehouses[0] : (po.warehouseId ?? null);
     }
 
     const [orgRow] = await tx
@@ -1805,12 +2330,54 @@ export async function createPurchaseReturnWorkflow(
 
         if (prod) {
           const nextStock = prod.stockQuantity - retLine.quantity;
-          if (!allowNegativeStock && nextStock < 0) {
+          const nextAvailable = nextStock - (prod.reservedQuantity || 0);
+          if (!allowNegativeStock && (nextStock < 0 || nextAvailable < 0)) {
             throw new AppSecurityError(
               400,
               'INSUFFICIENT_STOCK_FOR_RETURN',
-              `Insufficient on-hand stock for '${prod.name}' to complete purchase return.`
+              `Insufficient available stock for '${prod.name}' to complete purchase return.`
             );
+          }
+
+          if (targetWarehouseId !== null) {
+            await tx.execute(
+              sql`SELECT id FROM warehouse_stock WHERE organization_id = ${organizationId} AND warehouse_id = ${targetWarehouseId} AND product_id = ${prod.id} FOR UPDATE`
+            );
+            const whStockRows = await tx
+              .select()
+              .from(warehouseStock)
+              .where(
+                and(
+                  eq(warehouseStock.organizationId, organizationId),
+                  eq(warehouseStock.warehouseId, targetWarehouseId),
+                  eq(warehouseStock.productId, prod.id)
+                )
+              );
+            const currentWhQty = whStockRows[0]?.quantity ?? 0;
+            const currentWhReserved = whStockRows[0]?.reservedQuantity ?? 0;
+            const nextWhQty = currentWhQty - retLine.quantity;
+            const nextWhAvailable = nextWhQty - currentWhReserved;
+            if (!allowNegativeStock && (nextWhQty < 0 || nextWhAvailable < 0)) {
+              throw new AppSecurityError(
+                400,
+                'INSUFFICIENT_WAREHOUSE_STOCK_FOR_RETURN',
+                `Insufficient available stock in target warehouse for '${prod.name}' (on hand: ${currentWhQty}, reserved: ${currentWhReserved}, returning: ${retLine.quantity}).`
+              );
+            }
+            if (whStockRows.length > 0) {
+              await tx
+                .update(warehouseStock)
+                .set({ quantity: nextWhQty, updatedAt: new Date() })
+                .where(eq(warehouseStock.id, whStockRows[0].id));
+            } else {
+              await tx.insert(warehouseStock).values({
+                organizationId,
+                warehouseId: targetWarehouseId,
+                productId: prod.id,
+                quantity: nextWhQty,
+                reservedQuantity: 0,
+              });
+            }
           }
 
           await tx
@@ -1824,7 +2391,7 @@ export async function createPurchaseReturnWorkflow(
           await tx.insert(inventoryTransactions).values({
             organizationId,
             productId: prod.id,
-            warehouseId: po.warehouseId,
+            warehouseId: targetWarehouseId,
             type: 'out',
             quantity: retLine.quantity,
             unitCost: poItem.unitCost,
@@ -1853,7 +2420,7 @@ export async function createPurchaseReturnWorkflow(
         organizationId,
         purchaseOrderId: po.id,
         supplierId: po.supplierId,
-        warehouseId: po.warehouseId,
+        warehouseId: targetWarehouseId,
         returnNumber,
         reason,
         totalCreditAmount: fromCents(totalCreditCents),

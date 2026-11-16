@@ -32,6 +32,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { useWorkspace } from '../../context/WorkspaceContext.tsx';
+import { buildCsvDocument } from '../../lib/csv.ts';
 import {
   LaunchChecklistCategory,
   PlatformMetrics,
@@ -237,20 +238,22 @@ export const SuperAdminControlCenterView: React.FC = () => {
       l.id,
       l.timestamp,
       l.severity,
-      `"${l.action}"`,
-      `"${l.actorEmail}"`,
+      l.action,
+      l.actorEmail,
       l.organizationId || '',
       l.ipAddress || '',
-      `"${JSON.stringify(l.details).replace(/"/g, '""')}"`,
+      JSON.stringify(l.details),
     ]);
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
-    const encodedUri = encodeURI(csvContent);
+    const csvContent = buildCsvDocument(headers, rows);
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `nexora_security_audit_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.href = url;
+    link.download = `nexora_security_audit_${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   return (

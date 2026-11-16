@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   THEME_STORAGE_KEY,
   ThemePreference,
@@ -256,5 +258,29 @@ describe('Phase UI-1.2 Global Design System — Theme Resolution & Persistence',
     assert.equal(media.getListenerCount(), 0);
     media.triggerChange(true);
     assert.deepEqual(observedResolved, ['light', 'dark', 'light']);
+  });
+
+  it('9. exposes Light / Dark / System mode controls across LandingPage, Auth Gate, and AppShell', () => {
+    const landingSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/LandingPage.tsx'),
+      'utf8'
+    );
+    const appShellSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/AppShell.tsx'),
+      'utf8'
+    );
+    const selectorSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/ui/ThemeModeSelector.tsx'),
+      'utf8'
+    );
+
+    assert.ok(selectorSource.includes('Light'));
+    assert.ok(selectorSource.includes('Dark'));
+    assert.ok(selectorSource.includes('System'));
+    assert.ok(landingSource.includes('ThemeModeSelector'));
+    assert.ok(landingSource.includes('Landing page theme preference selector'));
+    assert.ok(landingSource.includes('Footer theme preference selector'));
+    assert.ok(appShellSource.includes('Auth screen theme preference selector'));
+    assert.ok(appShellSource.includes('onClick={toggleTheme}'));
   });
 });

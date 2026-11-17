@@ -33,7 +33,7 @@ npm test
 npm run build
 ```
 
-The ZIP snapshot does not contain a generated npm lockfile. Run `npm install` locally and commit the resulting `package-lock.json`. After that, switch both Docker build stages and CI to `npm ci` for reproducible builds.
+The repository includes a committed `package-lock.json`. Use `npm ci` for clean, reproducible installs in CI and both Docker stages. If dependencies change, update `package.json` and `package-lock.json` together, then verify with `npm ci` before committing.
 
 ## 4. Container build and local smoke test
 

@@ -79,8 +79,8 @@ Do not paste real secret values into commands, chat, source files or GitHub Acti
 ## 6. Database safety and migration policy
 
 - Take a fresh Cloud SQL backup before any migration or provider change.
-- The supplied ZIP contains Drizzle schema declarations but no SQL backup and no generated Drizzle migration history.
-- Compare the live Cloud SQL schema with `src/db/schema.ts`; do not assume their table counts match.
+- The repository contains an initial Drizzle migration (`drizzle/0000_violet_venus.sql`) and migration journal, but no SQL backup and no verified record that an existing live database matches this migration.
+- Compare the live database schema with both the migration and `src/db/schema.ts`; do not assume their table counts or migration state match.
 - Generate migrations in a development database, review every SQL statement, test on a restored copy, and only then apply to production.
 - Do not run `drizzle-kit push` against production as a shortcut.
 - Keep Cloud SQL intact until the replacement database is fully validated and a rollback window has passed.

@@ -78,7 +78,7 @@ Set `GEMINI_API_KEY`. The model can be overridden with `GEMINI_MODEL`; the defau
 
 - Razorpay: configure live keys and webhook secret, then complete end-to-end payment verification in Razorpay test mode before enabling live checkout.
 - WhatsApp: configure each organization's Meta Cloud API credentials, set `META_APP_SECRET`, and register the organization-specific webhook verification token. The webhook now rejects requests without valid Meta signatures.
-- SMTP and object storage: provider credentials and operational flows still need to be implemented and tested.
+- Cloudflare R2: the S3-compatible storage adapter is implemented. Provision an isolated staging bucket and verify upload, signed download, deletion, and access controls before enabling file workflows. SMTP outbound email is not implemented/configured in this snapshot.
 - Stripe: the adapter in this snapshot is not production-ready. Do not enable live Stripe payments.
 
 ## Health endpoints

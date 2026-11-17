@@ -33,7 +33,7 @@ npm test
 npm run build
 ```
 
-The repository includes a committed `package-lock.json`. Use `npm ci` for clean, reproducible installs in CI and both Docker stages. If dependencies change, update `package.json` and `package-lock.json` together, then verify with `npm ci` before committing.
+A `package-lock.json` is committed, but the current lockfile is not yet valid for `npm ci`: GitHub Actions reports missing platform-specific optional dependency entries (including Tailwind Oxide, esbuild, and lightningcss packages). Until the lockfile is regenerated and `npm ci` passes, keep CI and Docker on `npm install`. Regenerate the lockfile in a clean Node/npm environment, commit it with `package.json`, then switch to `npm ci` only after the exact CI command passes.
 
 ## 4. Container build and local smoke test
 

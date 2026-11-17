@@ -439,7 +439,7 @@ test('Phase 8 - 9: Non-admin employee cannot checkout or cancel subscription', a
 });
 
 test('Phase 8 - 10: Webhook signature verification and idempotent event processing', async () => {
-  const webhookSecret = 'nexora_whsec_2026';
+  const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET || 'nexora_whsec_2026';
   const eventId = `evt_test_${Date.now()}`;
   const payload = JSON.stringify({
     event: 'payment.captured',

@@ -11,6 +11,7 @@ import {
   getOrganizationFileSignedUrl,
   deleteOrganizationFile,
   getSignedUrlExpirySeconds,
+  getStorageBucketName,
   setStorageAdapterForTesting,
   StorageError,
 } from '../src/services/storage.ts';

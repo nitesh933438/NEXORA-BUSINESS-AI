@@ -33,7 +33,7 @@ npm test
 npm run build
 ```
 
-The ZIP snapshot does not contain a generated npm lockfile. Run `npm install` locally and commit the resulting `package-lock.json`. After that, switch both Docker build stages and CI to `npm ci` for reproducible builds.
+A `package-lock.json` is committed, but the current lockfile is not yet valid for `npm ci`: GitHub Actions reports missing platform-specific optional dependency entries (including Tailwind Oxide, esbuild, and lightningcss packages). Until the lockfile is regenerated and `npm ci` passes, keep CI and Docker on `npm install`. Regenerate the lockfile in a clean Node/npm environment, commit it with `package.json`, then switch to `npm ci` only after the exact CI command passes.
 
 ## 4. Container build and local smoke test
 
@@ -79,8 +79,8 @@ Do not paste real secret values into commands, chat, source files or GitHub Acti
 ## 6. Database safety and migration policy
 
 - Take a fresh Cloud SQL backup before any migration or provider change.
-- The supplied ZIP contains Drizzle schema declarations but no SQL backup and no generated Drizzle migration history.
-- Compare the live Cloud SQL schema with `src/db/schema.ts`; do not assume their table counts match.
+- The repository contains an initial Drizzle migration (`drizzle/0000_violet_venus.sql`) and migration journal, but no SQL backup and no verified record that an existing live database matches this migration.
+- Compare the live database schema with both the migration and `src/db/schema.ts`; do not assume their table counts or migration state match.
 - Generate migrations in a development database, review every SQL statement, test on a restored copy, and only then apply to production.
 - Do not run `drizzle-kit push` against production as a shortcut.
 - Keep Cloud SQL intact until the replacement database is fully validated and a rollback window has passed.
@@ -103,7 +103,8 @@ Do not paste real secret values into commands, chat, source files or GitHub Acti
 
 ### Storage and email
 
-- Binary object storage and SMTP are not fully implemented/configured in this source snapshot. Do not advertise uploads or outbound email as production-ready until those flows are implemented and tested.
+- The Cloudflare R2 S3-compatible adapter is implemented and requires `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and an explicitly provisioned `R2_BUCKET_NAME` in each environment. Live provider behavior has not yet been verified; test upload, signed download, deletion, tenant isolation, and failure handling against a dedicated staging bucket before enabling file workflows.
+- SMTP outbound email is not implemented/configured in this source snapshot. Do not advertise outbound email as production-ready.
 
 ## 8. Scaling and operations
 
@@ -111,7 +112,7 @@ Before increasing Cloud Run maximum instances:
 
 - Move automation queue polling to a dedicated worker service or implement database-backed distributed locking (`FOR UPDATE SKIP LOCKED`).
 - Replace the in-memory rate limiter with a shared store.
-- Add durable object storage for uploaded files.
+- Complete live Cloudflare R2 staging verification before enabling uploaded-file workflows.
 - Add structured error reporting, alerting and backup-restore drills.
 - Load-test the database pool and API concurrency.
 

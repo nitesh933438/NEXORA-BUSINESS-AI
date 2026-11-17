@@ -62,7 +62,7 @@ For managed PostgreSQL providers, set:
 
 For direct PostgreSQL / Cloud SQL TCP configuration, use `SQL_HOST`, `SQL_USER`, `SQL_PASSWORD`, and `SQL_DB_NAME`. For Cloud SQL on Google Cloud, prefer the Cloud SQL connector or Cloud SQL Auth Proxy rather than exposing the database publicly.
 
-**Important:** this source archive does not include a database dump or generated Drizzle migration history. Back up the existing Cloud SQL database and reconcile the live schema before running migrations or changing database providers. Do not run schema push against a production database without a reviewed migration plan.
+**Important:** the GitHub repository includes an initial Drizzle migration (`drizzle/0000_violet_venus.sql`) and journal, but no database dump or evidence that an existing live database matches that migration. Back up any existing database and reconcile its live schema before applying migrations or changing providers. Do not run schema push against production without a reviewed migration plan.
 
 ## Firebase Admin authentication
 

@@ -103,7 +103,8 @@ Do not paste real secret values into commands, chat, source files or GitHub Acti
 
 ### Storage and email
 
-- Binary object storage and SMTP are not fully implemented/configured in this source snapshot. Do not advertise uploads or outbound email as production-ready until those flows are implemented and tested.
+- The Cloudflare R2 S3-compatible adapter is implemented and requires `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, and an explicitly provisioned `R2_BUCKET_NAME` in each environment. Live provider behavior has not yet been verified; test upload, signed download, deletion, tenant isolation, and failure handling against a dedicated staging bucket before enabling file workflows.
+- SMTP outbound email is not implemented/configured in this source snapshot. Do not advertise outbound email as production-ready.
 
 ## 8. Scaling and operations
 
@@ -111,7 +112,7 @@ Before increasing Cloud Run maximum instances:
 
 - Move automation queue polling to a dedicated worker service or implement database-backed distributed locking (`FOR UPDATE SKIP LOCKED`).
 - Replace the in-memory rate limiter with a shared store.
-- Add durable object storage for uploaded files.
+- Complete live Cloudflare R2 staging verification before enabling uploaded-file workflows.
 - Add structured error reporting, alerting and backup-restore drills.
 - Load-test the database pool and API concurrency.
 

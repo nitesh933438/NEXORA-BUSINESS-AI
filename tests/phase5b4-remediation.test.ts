@@ -698,13 +698,37 @@ describe('Phase UI-5B.4: F-04 Sales Order Warehouse Fulfillment, Atomicity & Min
       status: 'draft',
       items: [{ productId: prodMainId, productName: 'Precision Sensor Matrix', quantity: 1, unitPrice: 80 }],
     });
+    // A draft order may only move to confirmed or cancelled; rejected transitions must not mutate it.
+    await assert.rejects(
+      () => updateSalesOrderStatusWorkflow(orgAId, ownerAId, ownerAEmail, testOrd.id, 'processing'),
+      (err: any) => err?.statusCode === 400 && err?.code === 'INVALID_STATUS_TRANSITION'
+    );
+    const [stillDraft] = await db.select().from(orders).where(eq(orders.id, testOrd.id));
+    assert.strictEqual(stillDraft.status, 'draft');
+
     await updateSalesOrderStatusWorkflow(orgAId, ownerAId, ownerAEmail, testOrd.id, 'confirmed', undefined, whBetaId);
     await updateSalesOrderStatusWorkflow(orgAId, ownerAId, ownerAEmail, testOrd.id, 'processing');
     await updateSalesOrderStatusWorkflow(orgAId, ownerAId, ownerAEmail, testOrd.id, 'completed');
-    await assert.rejects(
-      () => updateSalesOrderStatusWorkflow(orgAId, ownerAId, ownerAEmail, testOrd.id, 'draft'),
-      (err: any) => err?.statusCode === 400 && err?.code === 'INVALID_STATUS_TRANSITION'
-    );
+    for (const forbiddenStatus of ['draft', 'confirmed', 'processing', 'cancelled']) {
+      await assert.rejects(
+        () => updateSalesOrderStatusWorkflow(orgAId, ownerAId, ownerAEmail, testOrd.id, forbiddenStatus),
+        (err: any) => err?.statusCode === 400 && err?.code === 'INVALID_STATUS_TRANSITION'
+      );
+    }
+
+    const cancelledOrder = await createSalesOrderWorkflow(orgAId, ownerAId, ownerAEmail, {
+      customerId: customerAId,
+      customerName: 'Cancelled State Buyer',
+      status: 'draft',
+      items: [{ productId: prodMainId, productName: 'Precision Sensor Matrix', quantity: 1, unitPrice: 80 }],
+    });
+    await updateSalesOrderStatusWorkflow(orgAId, ownerAId, ownerAEmail, cancelledOrder.id, 'cancelled');
+    for (const forbiddenStatus of ['draft', 'confirmed', 'processing', 'completed']) {
+      await assert.rejects(
+        () => updateSalesOrderStatusWorkflow(orgAId, ownerAId, ownerAEmail, cancelledOrder.id, forbiddenStatus),
+        (err: any) => err?.statusCode === 400 && err?.code === 'INVALID_STATUS_TRANSITION'
+      );
+    }
 
     for (const badDefault of ['true', 'false', 1, 0, null]) {
       await assert.rejects(
@@ -717,6 +741,25 @@ describe('Phase UI-5B.4: F-04 Sales Order Warehouse Fulfillment, Atomicity & Min
         (err: any) => err?.statusCode === 400 && err?.code === 'INVALID_BOOLEAN'
       );
     }
+
+    // Explicit booleans are accepted, and omitting isDefault on update preserves the existing default.
+    const [defaultBeforeUpdate] = await db.select().from(warehouses).where(eq(warehouses.id, whAlphaId));
+    assert.strictEqual(defaultBeforeUpdate.isDefault, true);
+    await upsertWarehouseWorkflow(orgAId, ownerAId, ownerAEmail, {
+      code: defaultBeforeUpdate.code,
+      name: defaultBeforeUpdate.name,
+      location: defaultBeforeUpdate.location,
+    }, whAlphaId);
+    const [defaultAfterOmittedUpdate] = await db.select().from(warehouses).where(eq(warehouses.id, whAlphaId));
+    assert.strictEqual(defaultAfterOmittedUpdate.isDefault, true);
+
+    const explicitFalse = await upsertWarehouseWorkflow(orgAId, ownerAId, ownerAEmail, {
+      code: `WH-BOOL-FALSE-${Date.now()}`,
+      name: 'Explicit False Wh',
+      location: 'Test Location',
+      isDefault: false,
+    });
+    assert.strictEqual(explicitFalse.isDefault, false);
 
     await db.update(organizations).set({ allowNegativeStock: true }).where(eq(organizations.id, orgAId));
     await db.insert(warehouseStock).values({
@@ -747,5 +790,52 @@ describe('Phase UI-5B.4: F-04 Sales Order Warehouse Fulfillment, Atomicity & Min
       }),
       (err: any) => err?.statusCode === 400 && err?.code === 'INSUFFICIENT_WAREHOUSE_STOCK'
     );
+
+    // Exactly the unreserved quantity is transferable even while reservations exist.
+    await transferWarehouseStockWorkflow(orgAId, ownerAId, ownerAEmail, {
+      productId: prodMainId,
+      fromWarehouseId: whBetaId,
+      toWarehouseId: destWh.id,
+      quantity: 6,
+      reason: 'Transfer available unreserved units',
+    });
+    let [sourceAfterAvailableTransfer] = await db.select().from(warehouseStock).where(and(
+      eq(warehouseStock.organizationId, orgAId),
+      eq(warehouseStock.warehouseId, whBetaId),
+      eq(warehouseStock.productId, prodMainId)
+    ));
+    let [destAfterAvailableTransfer] = await db.select().from(warehouseStock).where(and(
+      eq(warehouseStock.organizationId, orgAId),
+      eq(warehouseStock.warehouseId, destWh.id),
+      eq(warehouseStock.productId, prodMainId)
+    ));
+    assert.strictEqual(sourceAfterAvailableTransfer.quantity, 4);
+    assert.strictEqual(sourceAfterAvailableTransfer.reservedQuantity, 4);
+    assert.strictEqual(destAfterAvailableTransfer.quantity, 6);
+
+    // Negative stock remains allowed only when no source units are reserved.
+    await db.update(warehouseStock)
+      .set({ quantity: 4, reservedQuantity: 0 })
+      .where(eq(warehouseStock.id, sourceAfterAvailableTransfer.id));
+    await transferWarehouseStockWorkflow(orgAId, ownerAId, ownerAEmail, {
+      productId: prodMainId,
+      fromWarehouseId: whBetaId,
+      toWarehouseId: destWh.id,
+      quantity: 6,
+      reason: 'Negative-stock transfer with zero reservations',
+    });
+    [sourceAfterAvailableTransfer] = await db.select().from(warehouseStock).where(and(
+      eq(warehouseStock.organizationId, orgAId),
+      eq(warehouseStock.warehouseId, whBetaId),
+      eq(warehouseStock.productId, prodMainId)
+    ));
+    [destAfterAvailableTransfer] = await db.select().from(warehouseStock).where(and(
+      eq(warehouseStock.organizationId, orgAId),
+      eq(warehouseStock.warehouseId, destWh.id),
+      eq(warehouseStock.productId, prodMainId)
+    ));
+    assert.strictEqual(sourceAfterAvailableTransfer.quantity, -2);
+    assert.strictEqual(sourceAfterAvailableTransfer.reservedQuantity, 0);
+    assert.strictEqual(destAfterAvailableTransfer.quantity, 12);
   });
 });

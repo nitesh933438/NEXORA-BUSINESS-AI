@@ -11,6 +11,7 @@ import {
   getOrganizationFileSignedUrl,
   deleteOrganizationFile,
   getSignedUrlExpirySeconds,
+  getStorageBucketName,
   setStorageAdapterForTesting,
   StorageError,
 } from '../src/services/storage.ts';
@@ -237,6 +238,24 @@ test('Phase 3A.1: Storage Security Hardening & Magic-Byte Validation Tests', asy
           return true;
         }
       );
+    });
+
+    // Production must never silently fall back to a shared/default bucket.
+    await t.test('Production storage fails closed when R2_BUCKET_NAME is missing', () => {
+      const previousMode = process.env.NODE_ENV;
+      const previousBucket = process.env.R2_BUCKET_NAME;
+      process.env.NODE_ENV = 'production';
+      delete process.env.R2_BUCKET_NAME;
+      try {
+        assert.throws(
+          () => getStorageBucketName(),
+          /R2_BUCKET_NAME is required in production/
+        );
+      } finally {
+        process.env.NODE_ENV = previousMode || 'test';
+        if (previousBucket === undefined) delete process.env.R2_BUCKET_NAME;
+        else process.env.R2_BUCKET_NAME = previousBucket;
+      }
     });
 
     // 10. Default URL expiry is 900 seconds

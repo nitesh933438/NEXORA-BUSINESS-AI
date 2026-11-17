@@ -27,7 +27,7 @@ NEXORA BUSINESS AI is a multi-tenant business management application built with 
 
 ```powershell
 Copy-Item .env.example .env
-npm install
+npm ci
 npm run dev
 ```
 

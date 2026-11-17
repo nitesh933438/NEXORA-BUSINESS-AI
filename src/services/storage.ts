@@ -94,7 +94,11 @@ function getR2Client() {
 }
 
 export function getStorageBucketName(): string {
-  return process.env.R2_BUCKET_NAME || 'nexora-production-storage';
+  const bucketName = process.env.R2_BUCKET_NAME?.trim();
+  if (!bucketName && process.env.NODE_ENV === 'production') {
+    throw new Error('FATAL: R2_BUCKET_NAME is required in production. Refusing to use a fallback bucket.');
+  }
+  return bucketName || 'nexora-production-storage';
 }
 
 export function getSignedUrlExpirySeconds(): number {

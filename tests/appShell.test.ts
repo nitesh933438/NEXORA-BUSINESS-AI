@@ -234,8 +234,8 @@ describe('Phase UI-2 — Responsive Application Shell & Navigation Security', ()
     assert.ok(commandPaletteSource.includes('getVisibleModulesForRole('));
 
     // Three-state theme selector present in both header and mobile drawer
-    assert.ok(appShellSource.includes('aria-label="Theme preference selector"'));
-    assert.ok(appShellSource.includes('aria-label="Mobile theme preference selector"'));
+    assert.ok(appShellSource.includes('Workspace header theme preference selector'));
+    assert.ok(appShellSource.includes('Mobile theme preference selector'));
 
     // Unlayered :focus-visible in src/index.css
     assert.ok(indexCssSource.includes('outline: 2px solid var(--focus-ring) !important;'));

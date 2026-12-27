@@ -1,0 +1,76 @@
+{
+  "id": "/",
+  "name": "NEXORA BUSINESS AI",
+  "short_name": "NEXORA",
+  "description": "Your Complete AI-Powered Business Operating System — Multi-tenant enterprise SaaS platform unifying CRM, sales, inventory, finance, HR, projects, automation, and AI insights.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#0B0F19",
+  "theme_color": "#7c3aed",
+  "categories": ["business", "productivity", "finance"],
+  "icons": [
+    {
+      "src": "/icons/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/pwa-maskable-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icons/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Executive Overview",
+      "short_name": "Overview",
+      "description": "Open your live workspace dashboard and KPIs",
+      "url": "/app",
+      "icons": [{ "src": "/icons/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "CRM Customers",
+      "short_name": "CRM",
+      "description": "Manage customer accounts and activity",
+      "url": "/app/crm",
+      "icons": [{ "src": "/icons/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Quotations & Invoices",
+      "short_name": "Invoices",
+      "description": "Issue invoices and track payment settlements",
+      "url": "/app/quotations-invoices",
+      "icons": [{ "src": "/icons/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "AI Business Assistant",
+      "short_name": "AI Copilot",
+      "description": "Query live business analytics with NEXORA AI",
+      "url": "/app/ai-assistant",
+      "icons": [{ "src": "/icons/pwa-192x192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

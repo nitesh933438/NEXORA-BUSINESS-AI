@@ -1,0 +1,74 @@
+name: NEXORA CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: nexora-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: nexora_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d nexora_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/nexora_test
+      DB_SSL: "false"
+      META_APP_SECRET: ci-meta-app-secret
+      WHATSAPP_TOKEN_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      RAZORPAY_WEBHOOK_SECRET: nexora-whsec-ci-test-only
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node.js 24 (24.12+)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+      - name: Verify Node.js runtime meets >=24.12.0
+        run: |
+          node -e '
+            const [major, minor] = process.versions.node.split(".").map(Number);
+            if (major < 24 || (major === 24 && minor < 12)) {
+              console.error("Unsupported Node.js version:", process.versions.node);
+              process.exit(1);
+            }
+            console.log("Verified Node.js runtime:", process.versions.node);
+          '
+      - name: Install dependencies (clean install)
+        run: npm ci
+      - name: Verify local migration integrity
+        run: npm run db:verify-local
+      - name: TypeScript check
+        run: npm run check
+      - name: Create isolated test schema
+        run: npm run db:push:test
+      - name: Unit tests (23 files)
+        run: npm run test:unit
+      - name: Integration tests against isolated PostgreSQL (51 files)
+        run: npm run test:integration
+      - name: Production build
+        run: npm run build
+      - name: Production Docker image build
+        run: docker build -t nexora-business-ai:ci .

@@ -1,0 +1,48 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1794581005194,
+      "tag": "0000_violet_venus",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796320053374,
+      "tag": "0001_fantastic_thor_girl",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796459530411,
+      "tag": "0002_stock_transfers",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796545930411,
+      "tag": "0003_attendance_shift_uniqueness",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796632330411,
+      "tag": "0004_phase4d4_reporting_and_schedules",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796718730411,
+      "tag": "0005_phase5a1_hardening",
+      "breakpoints": true
+    }
+  ]
+}

@@ -1,0 +1,88 @@
+name: Scheduled Worker Tick (Automations & Reports)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: production-worker-tick
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  worker-tick:
+    name: Trigger Authenticated Internal Worker Tick
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 5
+
+    steps:
+      - name: Invoke authenticated POST /api/internal/worker/tick
+        env:
+          PRODUCTION_BACKEND_URL: ${{ vars.PRODUCTION_BACKEND_URL }}
+          WORKER_CRON_SECRET: ${{ secrets.WORKER_CRON_SECRET }}
+        run: |
+          node -e '
+            (async () => {
+              const baseUrl = (process.env.PRODUCTION_BACKEND_URL || "").trim().replace(/\/+$/, "");
+              const secret = (process.env.WORKER_CRON_SECRET || "").trim();
+
+              if (!baseUrl || !baseUrl.startsWith("https://")) {
+                console.error("[WORKER_TICK_CONFIG_ERROR] PRODUCTION_BACKEND_URL repository/environment variable must be a valid https:// URL.");
+                process.exit(1);
+              }
+              if (!secret || secret.length < 16) {
+                console.error("[WORKER_TICK_CONFIG_ERROR] WORKER_CRON_SECRET environment secret is missing or too short.");
+                process.exit(1);
+              }
+
+              const endpoint = `${baseUrl}/api/internal/worker/tick`;
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), 30_000);
+
+              try {
+                const res = await fetch(endpoint, {
+                  method: "POST",
+                  headers: {
+                    "Authorization": `Bearer ${secret}`,
+                    "Content-Type": "application/json",
+                  },
+                  signal: controller.signal,
+                });
+
+                const text = await res.text();
+                let parsed = null;
+                try { parsed = JSON.parse(text); } catch { /* non-JSON body */ }
+
+                if (res.status === 200) {
+                  console.log("[WORKER_TICK_OK]", JSON.stringify({
+                    httpStatus: res.status,
+                    status: parsed?.status,
+                    durationMs: parsed?.durationMs,
+                    staleRecovery: parsed?.staleRecovery,
+                    scheduleEvaluation: parsed?.scheduleEvaluation,
+                    queue: parsed?.queue,
+                  }));
+                  process.exit(0);
+                }
+
+                if (res.status === 409 && parsed?.code === "WORKER_TICK_IN_PROGRESS") {
+                  console.log("[WORKER_TICK_SKIPPED] Another worker tick is already in progress (HTTP 409).");
+                  process.exit(0);
+                }
+
+                console.error("[WORKER_TICK_FAILED]", JSON.stringify({
+                  httpStatus: res.status,
+                  code: parsed?.code || "UNKNOWN",
+                  error: parsed?.error || "Worker tick endpoint returned an error.",
+                }));
+                process.exit(1);
+              } catch (err) {
+                console.error("[WORKER_TICK_NETWORK_ERROR]", err instanceof Error ? err.message : "Network request failed.");
+                process.exit(1);
+              } finally {
+                clearTimeout(timer);
+              }
+            })();
+          '

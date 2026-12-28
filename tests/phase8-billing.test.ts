@@ -573,6 +573,12 @@ test('Phase 8 - 13 (SEC-01): Missing plans and empty feature lists fail closed w
   // 2. Verified Free-plan features ('crm_basic', 'invoicing', 'tasks') are allowed within Free quotas
   const freeAllowed = await checkFeatureEntitlementAndQuota(orgBId, 'crm_basic');
   assert.equal(freeAllowed.allowed, true);
+  const freeBasicAi = await checkFeatureEntitlementAndQuota(orgBId, 'ai_assistant_basic', 'ai_requests');
+  assert.equal(freeBasicAi.allowed, false);
+  assert.equal(freeBasicAi.code, 'PLAN_UPGRADE_REQUIRED');
+  const freeFullAi = await checkFeatureEntitlementAndQuota(orgBId, 'ai_assistant_full', 'ai_requests');
+  assert.equal(freeFullAi.allowed, false);
+  assert.equal(freeFullAi.code, 'PLAN_UPGRADE_REQUIRED');
 
   // 3. A plan with an empty features list ('[]') must deny feature access
   const [emptyFeaturePlan] = await db

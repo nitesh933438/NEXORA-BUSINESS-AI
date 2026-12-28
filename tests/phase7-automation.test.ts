@@ -13,6 +13,8 @@ import {
   automationWorkflows,
   organizationMemberships,
   organizations,
+  saasPlans,
+  subscriptions,
   users,
 } from '../src/db/schema.ts';
 import {
@@ -26,6 +28,7 @@ import {
   WorkflowEdge,
 } from '../src/db/phase7AutomationEngine.ts';
 import { and, eq } from 'drizzle-orm';
+import { ensureDefaultSaaSPlansSeeded } from '../src/db/phase8BillingWorkflows.ts';
 
 let server: Server;
 let baseUrl = '';
@@ -484,8 +487,19 @@ test('Test 7: Failed step exhausts retry limit and moves to Dead-Letter Queue (D
 // ----------------------------------------------------------------------------
 // TEST 8: AI Workflow Generator Endpoint produces validated draft (Never auto-activates)
 // ----------------------------------------------------------------------------
-test('Test 8: AI Workflow Generator returns structured preview and remains disabled draft', async () => {
-  const aiRes = await fetch(`${baseUrl}/api/organizations/${orgAId}/automation/ai/generate`, {
+test('Test 8: AI entitlements block Free and Starter full-suite generation while Professional remains enabled', async () => {
+  await ensureDefaultSaaSPlansSeeded();
+  const [freePlan] = await db.select().from(saasPlans).where(eq(saasPlans.key, 'free')).limit(1);
+  const [starterPlan] = await db.select().from(saasPlans).where(eq(saasPlans.key, 'starter')).limit(1);
+  const [professionalPlan] = await db.select().from(saasPlans).where(eq(saasPlans.key, 'professional')).limit(1);
+  const [originalSubscription] = await db
+    .select()
+    .from(subscriptions)
+    .where(eq(subscriptions.organizationId, orgAId))
+    .limit(1);
+  assert.ok(freePlan && starterPlan && professionalPlan && originalSubscription);
+
+  const generateRequest = () => fetch(`${baseUrl}/api/organizations/${orgAId}/automation/ai/generate`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -496,11 +510,42 @@ test('Test 8: AI Workflow Generator returns structured preview and remains disab
     }),
   });
 
-  assert.equal(aiRes.status, 200);
+  try {
+    // Free has no AI entitlement.
+    await db.update(subscriptions)
+      .set({ planId: freePlan.id, planName: freePlan.name, status: 'active' })
+      .where(eq(subscriptions.organizationId, orgAId));
+    const freeRes = await generateRequest();
+    assert.equal(freeRes.status, 403);
+    assert.equal((await freeRes.json()).code, 'PLAN_UPGRADE_REQUIRED');
+
+    // Starter includes Basic AI chat, not the Full AI Suite workflow generator.
+    await db.update(subscriptions)
+      .set({ planId: starterPlan.id, planName: starterPlan.name, status: 'active' })
+      .where(eq(subscriptions.organizationId, orgAId));
+    const starterRes = await generateRequest();
+    assert.equal(starterRes.status, 403);
+    assert.equal((await starterRes.json()).code, 'PLAN_UPGRADE_REQUIRED');
+
+    // Professional retains the configured Full AI Suite entitlement.
+    await db.update(subscriptions)
+      .set({ planId: professionalPlan.id, planName: professionalPlan.name, status: 'active' })
+      .where(eq(subscriptions.organizationId, orgAId));
+    const aiRes = await generateRequest();
+    assert.equal(aiRes.status, 200);
   const aiData = await aiRes.json();
   assert.ok(aiData.name);
   assert.equal(aiData.status, 'draft');
   assert.equal(aiData.isActive, false); // Critical safety rule: AI must never auto-activate
   assert.ok(Array.isArray(aiData.nodes) && aiData.nodes.length >= 2);
   assert.equal(aiData.validation.valid, true);
+  } finally {
+    await db.update(subscriptions)
+      .set({
+        planId: originalSubscription.planId,
+        planName: originalSubscription.planName,
+        status: originalSubscription.status,
+      })
+      .where(eq(subscriptions.organizationId, orgAId));
+  }
 });

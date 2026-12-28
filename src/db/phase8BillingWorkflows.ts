@@ -71,8 +71,8 @@ export const DEFAULT_SAAS_PLANS: Array<{
     currency: 'INR',
     trialDays: 0,
     maxUsers: 2,
-    aiRequestsQuota: 50,
-    aiTokensQuota: 25000,
+    aiRequestsQuota: 0,
+    aiTokensQuota: 0,
     whatsappMessagesQuota: 0,
     automationExecutionsQuota: 50,
     campaignsQuota: 2,
@@ -2179,8 +2179,8 @@ export async function recordUsageMetricWorkflow(
 const VERIFIED_FREE_PLAN_FALLBACK = {
   name: 'Free',
   maxUsers: 2,
-  aiRequestsQuota: 50,
-  aiTokensQuota: 25000,
+  aiRequestsQuota: 0,
+  aiTokensQuota: 0,
   whatsappMessagesQuota: 0,
   automationExecutionsQuota: 50,
   campaignsQuota: 2,
@@ -2369,7 +2369,7 @@ export async function checkFeatureEntitlementAndQuota(
     };
   }
 
-  if (normalizedFeatureKey !== 'basic' && !planFeatures.includes(normalizedFeatureKey)) {
+  if (!(normalizedFeatureKey === 'basic' && requiredQuotaMetric === 'team_members') && !planFeatures.includes(normalizedFeatureKey)) {
     return {
       allowed: false,
       code: 'PLAN_UPGRADE_REQUIRED',

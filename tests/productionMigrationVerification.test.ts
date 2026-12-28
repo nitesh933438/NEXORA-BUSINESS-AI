@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
@@ -10,6 +11,8 @@ import {
   inspectMigrationSafety,
   loadExpectedMigrations,
   REQUIRED_PHASE_4D4_COLUMNS,
+  REQUIRED_PHASE_4D4_POST_DEPLOY_SYNC_COLUMNS,
+  REQUIRED_PHASE_4D4_POST_DEPLOY_SYNC_INDEXES,
   sanitizeVerificationError,
   splitNormalizedMigrationStatements,
   verifyAdditiveOnlyStatements,
@@ -21,6 +24,10 @@ import {
 const ALL_MOCK_COLUMN_ROWS = [
   { table_name: 'employees', column_name: 'shift_id' },
   ...REQUIRED_PHASE_4D4_COLUMNS.map((c) => ({ table_name: c.table, column_name: c.column })),
+  ...REQUIRED_PHASE_4D4_POST_DEPLOY_SYNC_COLUMNS.map((c) => ({
+    table_name: c.table,
+    column_name: c.column,
+  })),
 ];
 
 const ALL_MOCK_TABLES_ROW = {
@@ -34,9 +41,9 @@ const ALL_MOCK_TABLES_ROW = {
 };
 
 describe('Phase 3B-10B, 4C-3.1, 4D-4.2 & 5A.1 — Production Migration Assertion Guard', () => {
-  it('loads expected sequential migrations from drizzle/meta/_journal.json including 0002, 0003, 0004, and 0005', () => {
+  it('loads expected sequential migrations from drizzle/meta/_journal.json including 0002, 0003, 0004, 0005, and 0006', () => {
     const migrations = loadExpectedMigrations();
-    assert.equal(migrations.length, 6);
+    assert.equal(migrations.length, 7);
     assert.deepEqual(
       migrations.map((m) => ({ idx: m.idx, tag: m.tag, when: m.when })),
       [
@@ -46,6 +53,7 @@ describe('Phase 3B-10B, 4C-3.1, 4D-4.2 & 5A.1 — Production Migration Assertion
         { idx: 3, tag: '0003_attendance_shift_uniqueness', when: 1796545930411 },
         { idx: 4, tag: '0004_phase4d4_reporting_and_schedules', when: 1796632330411 },
         { idx: 5, tag: '0005_phase5a1_hardening', when: 1796718730411 },
+        { idx: 6, tag: '0006_phase4d4_post_deploy_sync', when: 1796805130411 },
       ]
     );
     for (const m of migrations) {
@@ -165,6 +173,7 @@ describe('Phase 3B-10B, 4C-3.1, 4D-4.2 & 5A.1 — Production Migration Assertion
           '0003_attendance_shift_uniqueness',
           '0004_phase4d4_reporting_and_schedules',
           '0005_phase5a1_hardening',
+          '0006_phase4d4_post_deploy_sync',
         ]
       );
       assert.deepEqual(preReport.verifiedPrerequisiteTables, [
@@ -187,11 +196,13 @@ describe('Phase 3B-10B, 4C-3.1, 4D-4.2 & 5A.1 — Production Migration Assertion
 
       await runSqlFile('0002_stock_transfers.sql');
       await runSqlFile('0003_attendance_shift_uniqueness.sql');
-      // Execute 0004 & 0005 TWICE to prove repeat-execution idempotency with zero data loss
+      // Execute 0004, 0005 & 0006 TWICE to prove repeat-execution idempotency with zero data loss
       await runSqlFile('0004_phase4d4_reporting_and_schedules.sql');
       await runSqlFile('0004_phase4d4_reporting_and_schedules.sql');
       await runSqlFile('0005_phase5a1_hardening.sql');
       await runSqlFile('0005_phase5a1_hardening.sql');
+      await runSqlFile('0006_phase4d4_post_deploy_sync.sql');
+      await runSqlFile('0006_phase4d4_post_deploy_sync.sql');
 
       for (const m of expected.slice(2)) {
         await pglite.query(
@@ -201,12 +212,25 @@ describe('Phase 3B-10B, 4C-3.1, 4D-4.2 & 5A.1 — Production Migration Assertion
       }
 
       const report = await verifyProductionMigrations((sql) => pglite.query(sql));
-      assert.equal(report.verifiedMigrations.length, 6);
+      assert.equal(report.verifiedMigrations.length, 7);
       assert.equal(report.verifiedMigrations[2]?.tag, '0002_stock_transfers');
       assert.equal(report.verifiedMigrations[3]?.tag, '0003_attendance_shift_uniqueness');
       assert.equal(report.verifiedMigrations[4]?.tag, '0004_phase4d4_reporting_and_schedules');
       assert.equal(report.verifiedMigrations[5]?.tag, '0005_phase5a1_hardening');
+      assert.equal(report.verifiedMigrations[6]?.tag, '0006_phase4d4_post_deploy_sync');
       assert.deepEqual(report.verifiedTables, [...ALL_REQUIRED_TABLES]);
+      for (const col of REQUIRED_PHASE_4D4_POST_DEPLOY_SYNC_COLUMNS) {
+        assert.ok(
+          report.verifiedColumns.includes(`public.${col.table}.${col.column}`),
+          `Expected verified column public.${col.table}.${col.column}`
+        );
+      }
+      for (const idx of REQUIRED_PHASE_4D4_POST_DEPLOY_SYNC_INDEXES) {
+        assert.ok(
+          report.verifiedIndexes.includes(idx),
+          `Expected verified index ${idx}`
+        );
+      }
       assert.equal(report.verifiedForeignKeys.length, ALL_REQUIRED_FOREIGN_KEYS.length);
       assert.equal(report.verifiedIndexes.length, ALL_REQUIRED_INDEXES.length);
 
@@ -585,6 +609,14 @@ describe('Phase 3B-10B, 4C-3.1, 4D-4.2 & 5A.1 — Production Migration Assertion
     const safe0005 = inspectMigrationSafety(migration0005Sql, '0005_phase5a1_hardening');
     assert.equal(safe0005.safe, true);
     assert.deepEqual(safe0005.violations, []);
+
+    const migration0006Sql = fs.readFileSync(
+      path.resolve(process.cwd(), 'drizzle', '0006_phase4d4_post_deploy_sync.sql'),
+      'utf8'
+    );
+    const safe0006 = inspectMigrationSafety(migration0006Sql, '0006_phase4d4_post_deploy_sync');
+    assert.equal(safe0006.safe, true);
+    assert.deepEqual(safe0006.violations, []);
   });
 
   it('redacts connection strings and credentials from error output', () => {
@@ -596,12 +628,12 @@ describe('Phase 3B-10B, 4C-3.1, 4D-4.2 & 5A.1 — Production Migration Assertion
     assert.match(sanitized, /\[REDACTED_DATABASE_URL\]/);
   });
 
-  it('Phase 5E.2: enforces strict positive additive allowlist and raw Buffer verification on 0004 statements', () => {
+  it('Phase 5E.2: enforces strict positive additive allowlist and raw Buffer verification on 0004 and 0006 statements', () => {
     const raw0004Buf = fs.readFileSync(
       path.resolve(process.cwd(), 'drizzle', '0004_phase4d4_reporting_and_schedules.sql')
     );
     const statements0004 = splitNormalizedMigrationStatements(raw0004Buf.toString('utf8'));
-    assert.ok(statements0004.length >= 25);
+    assert.equal(statements0004.length, 23);
 
     const allowlist0004 = verifyAdditiveOnlyStatements(
       statements0004,
@@ -613,6 +645,209 @@ describe('Phase 3B-10B, 4C-3.1, 4D-4.2 & 5A.1 — Production Migration Assertion
     const candidateCheck = verifyHistoricalMigrationFileCandidate(raw0004Buf);
     assert.equal(candidateCheck.rawBuffer.equals(raw0004Buf), true);
     assert.equal(candidateCheck.safe, true);
-    assert.equal(candidateCheck.matchesTargetHash, false);
+    assert.equal(candidateCheck.matchesTargetHash, true);
+
+    const raw0006Buf = fs.readFileSync(
+      path.resolve(process.cwd(), 'drizzle', '0006_phase4d4_post_deploy_sync.sql')
+    );
+    const statements0006 = splitNormalizedMigrationStatements(raw0006Buf.toString('utf8'));
+    assert.equal(statements0006.length, 15);
+
+    const allowlist0006 = verifyAdditiveOnlyStatements(
+      statements0006,
+      '0006_phase4d4_post_deploy_sync'
+    );
+    assert.equal(allowlist0006.safe, true);
+    assert.deepEqual(allowlist0006.violations, []);
+  });
+
+  it('Migration 0006 missing from journal fails loadExpectedMigrations', () => {
+    const realDrizzleDir = path.resolve(process.cwd(), 'drizzle');
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexora-mig0006-req-'));
+    try {
+      fs.cpSync(realDrizzleDir, tempDir, { recursive: true });
+      const journalPath = path.join(tempDir, 'meta', '_journal.json');
+      const journal = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+      journal.entries = journal.entries.filter(
+        (e: { tag: string }) => e.tag !== '0006_phase4d4_post_deploy_sync'
+      );
+      fs.writeFileSync(journalPath, JSON.stringify(journal, null, 2), 'utf8');
+
+      assert.throws(
+        () => loadExpectedMigrations(tempDir),
+        (err: Error) => {
+          assert.match(err.message, /\[MIGRATION_VERIFY_FAILED\]/);
+          assert.match(err.message, /0006_phase4d4_post_deploy_sync/);
+          assert.match(err.message, /missing from drizzle\/meta\/_journal\.json/);
+          return true;
+        }
+      );
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Migration 0006 missing from drizzle.__drizzle_migrations: FAIL', async () => {
+    const expected = loadExpectedMigrations();
+    const without0006 = expected.filter((m) => m.tag !== '0006_phase4d4_post_deploy_sync');
+
+    await assert.rejects(
+      async () => {
+        await verifyProductionMigrations(async (sql) => {
+          if (sql.includes('drizzle.__drizzle_migrations')) {
+            return {
+              rows: without0006.map((m, i) => ({
+                id: i + 1,
+                hash: m.hash,
+                created_at: String(m.when),
+              })),
+            };
+          }
+          return { rows: [] };
+        });
+      },
+      (err: Error) => {
+        assert.match(err.message, /\[MIGRATION_VERIFY_FAILED\]/);
+        assert.match(err.message, /0006_phase4d4_post_deploy_sync/);
+        assert.match(err.message, /NOT applied in drizzle\.__drizzle_migrations/);
+        return true;
+      }
+    );
+  });
+
+  it('Missing audit_logs columns from migration 0006: FAIL (even when other tables share column names)', async () => {
+    const expected = loadExpectedMigrations();
+    assert.equal(REQUIRED_PHASE_4D4_POST_DEPLOY_SYNC_COLUMNS.length, 11);
+
+    // Explicitly remove audit_logs.status and audit_logs.idempotency_key while keeping
+    // report_schedules.status in ALL_MOCK_COLUMN_ROWS to prove table-qualified checks.
+    const missingTwoCols = ALL_MOCK_COLUMN_ROWS.filter(
+      (c) =>
+        !(c.table_name === 'audit_logs' && (c.column_name === 'status' || c.column_name === 'idempotency_key'))
+    );
+
+    await assert.rejects(
+      async () => {
+        await verifyProductionMigrations(async (sql) => {
+          if (sql.includes('drizzle.__drizzle_migrations')) {
+            return {
+              rows: expected.map((m, i) => ({
+                id: i + 1,
+                hash: m.hash,
+                created_at: String(m.when),
+              })),
+            };
+          }
+          if (sql.includes('to_regclass')) {
+            return { rows: [ALL_MOCK_TABLES_ROW] };
+          }
+          if (sql.includes('information_schema.columns')) {
+            return {
+              rows: [
+                ...missingTwoCols,
+                { table_name: 'report_schedules', column_name: 'status' },
+              ],
+            };
+          }
+          return { rows: [] };
+        });
+      },
+      (err: Error) => {
+        assert.match(err.message, /\[MIGRATION_VERIFY_FAILED\]/);
+        assert.match(err.message, /public\.audit_logs\.status/);
+        assert.match(err.message, /public\.audit_logs\.idempotency_key/);
+        return true;
+      }
+    );
+  });
+
+  it('Missing audit_logs indexes from migration 0006: FAIL', async () => {
+    const expected = loadExpectedMigrations();
+    assert.equal(REQUIRED_PHASE_4D4_POST_DEPLOY_SYNC_INDEXES.length, 4);
+
+    for (const missingIdx of REQUIRED_PHASE_4D4_POST_DEPLOY_SYNC_INDEXES) {
+      await assert.rejects(
+        async () => {
+          await verifyProductionMigrations(async (sql) => {
+            if (sql.includes('drizzle.__drizzle_migrations')) {
+              return {
+                rows: expected.map((m, i) => ({
+                  id: i + 1,
+                  hash: m.hash,
+                  created_at: String(m.when),
+                })),
+              };
+            }
+            if (sql.includes('to_regclass')) {
+              return { rows: [ALL_MOCK_TABLES_ROW] };
+            }
+            if (sql.includes('information_schema.columns')) {
+              return { rows: ALL_MOCK_COLUMN_ROWS };
+            }
+            if (sql.includes('pg_constraint')) {
+              return {
+                rows: ALL_REQUIRED_FOREIGN_KEYS.map((fk) => ({ constraint_name: fk })),
+              };
+            }
+            if (sql.includes('pg_indexes')) {
+              return {
+                rows: ALL_REQUIRED_INDEXES.filter((idx) => idx !== missingIdx).map((idx) => ({
+                  indexname: idx,
+                })),
+              };
+            }
+            return { rows: [] };
+          });
+        },
+        (err: Error) => {
+          assert.match(err.message, /\[MIGRATION_VERIFY_FAILED\]/);
+          assert.match(err.message, /Missing required index\(es\)/);
+          assert.ok(err.message.includes(missingIdx), `Expected error to mention ${missingIdx}`);
+          return true;
+        }
+      );
+    }
+  });
+
+  it('All expected migration 0006 audit_logs columns and indexes pass verification', async () => {
+    const expected = loadExpectedMigrations();
+
+    const report = await verifyProductionMigrations(async (sql) => {
+      if (sql.includes('drizzle.__drizzle_migrations')) {
+        return {
+          rows: expected.map((m, i) => ({
+            id: i + 1,
+            hash: m.hash,
+            created_at: String(m.when),
+          })),
+        };
+      }
+      if (sql.includes('to_regclass')) {
+        return { rows: [ALL_MOCK_TABLES_ROW] };
+      }
+      if (sql.includes('information_schema.columns')) {
+        return { rows: ALL_MOCK_COLUMN_ROWS };
+      }
+      if (sql.includes('pg_constraint')) {
+        return {
+          rows: ALL_REQUIRED_FOREIGN_KEYS.map((fk) => ({ constraint_name: fk })),
+        };
+      }
+      if (sql.includes('pg_indexes')) {
+        return {
+          rows: ALL_REQUIRED_INDEXES.map((idx) => ({ indexname: idx })),
+        };
+      }
+      return { rows: [] };
+    });
+
+    assert.equal(report.verifiedMigrations.length, 7);
+    assert.equal(report.verifiedMigrations[6]?.tag, '0006_phase4d4_post_deploy_sync');
+    for (const col of REQUIRED_PHASE_4D4_POST_DEPLOY_SYNC_COLUMNS) {
+      assert.ok(report.verifiedColumns.includes(`public.audit_logs.${col.column}`));
+    }
+    for (const idx of REQUIRED_PHASE_4D4_POST_DEPLOY_SYNC_INDEXES) {
+      assert.ok(report.verifiedIndexes.includes(idx));
+    }
   });
 });

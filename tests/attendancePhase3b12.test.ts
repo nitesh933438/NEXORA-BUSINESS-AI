@@ -727,9 +727,16 @@ describe('Phase 3B-12 — Attendance & Leave Management Logic, RBAC, Guardrails 
       actualRole: 'owner',
       bundle: SAMPLE_BUNDLE,
     });
-    const html = renderToStaticMarkup(
-      React.createElement(WorkspaceContext.Provider, { value: ctx }, React.createElement(AttendanceModuleView))
-    );
+    const realDateNow = Date.now;
+    let html = '';
+    try {
+      Date.now = () => Date.parse('2026-12-20T12:00:00.000Z');
+      html = renderToStaticMarkup(
+        React.createElement(WorkspaceContext.Provider, { value: ctx }, React.createElement(AttendanceModuleView))
+      );
+    } finally {
+      Date.now = realDateNow;
+    }
     assert.ok(html.includes('Attendance &amp; Leave Management'));
     assert.ok(html.includes('Check In'));
     assert.ok(html.includes('Check Out'));

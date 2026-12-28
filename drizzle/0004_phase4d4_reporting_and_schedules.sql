@@ -1,37 +1,6 @@
--- NEXORA BUSINESS AI — PHASE 4D-3 & PHASE 4D-4 / 4D-4.1 / 4D-4.2:
--- AUDIT LOGS HARDENING (F-014) + ADVANCED REPORTING & SCHEDULED BUSINESS REPORTS (F-015)
+-- NEXORA BUSINESS AI — PHASE 4D-4 / 4D-4.1 / 4D-4.2: ADVANCED REPORTING & SCHEDULED BUSINESS REPORTS (F-015)
 -- Strictly additive & idempotent PostgreSQL migration (safe for repeat execution; zero destructive DDL/DML).
 
-ALTER TABLE "audit_logs" ADD COLUMN IF NOT EXISTS "actor_name" text;
---> statement-breakpoint
-ALTER TABLE "audit_logs" ADD COLUMN IF NOT EXISTS "action_category" text DEFAULT 'general' NOT NULL;
---> statement-breakpoint
-ALTER TABLE "audit_logs" ADD COLUMN IF NOT EXISTS "description" text;
---> statement-breakpoint
-ALTER TABLE "audit_logs" ADD COLUMN IF NOT EXISTS "old_values" jsonb;
---> statement-breakpoint
-ALTER TABLE "audit_logs" ADD COLUMN IF NOT EXISTS "new_values" jsonb;
---> statement-breakpoint
-ALTER TABLE "audit_logs" ADD COLUMN IF NOT EXISTS "request_id" text;
---> statement-breakpoint
-ALTER TABLE "audit_logs" ADD COLUMN IF NOT EXISTS "source" text DEFAULT 'user' NOT NULL;
---> statement-breakpoint
-ALTER TABLE "audit_logs" ADD COLUMN IF NOT EXISTS "ip_address" text;
---> statement-breakpoint
-ALTER TABLE "audit_logs" ADD COLUMN IF NOT EXISTS "user_agent" text;
---> statement-breakpoint
-ALTER TABLE "audit_logs" ADD COLUMN IF NOT EXISTS "status" text DEFAULT 'success' NOT NULL;
---> statement-breakpoint
-ALTER TABLE "audit_logs" ADD COLUMN IF NOT EXISTS "idempotency_key" text;
---> statement-breakpoint
-CREATE INDEX IF NOT EXISTS "audit_logs_org_action_idx" ON "audit_logs" USING btree ("organization_id", "action");
---> statement-breakpoint
-CREATE INDEX IF NOT EXISTS "audit_logs_org_entity_idx" ON "audit_logs" USING btree ("organization_id", "entity_type", "entity_id");
---> statement-breakpoint
-CREATE INDEX IF NOT EXISTS "audit_logs_org_category_idx" ON "audit_logs" USING btree ("organization_id", "action_category");
---> statement-breakpoint
-CREATE UNIQUE INDEX IF NOT EXISTS "audit_logs_org_idempotency_uidx" ON "audit_logs" USING btree ("organization_id", "idempotency_key");
---> statement-breakpoint
 ALTER TABLE "saved_reports" ADD COLUMN IF NOT EXISTS "report_type" text DEFAULT 'sales' NOT NULL;
 --> statement-breakpoint
 ALTER TABLE "saved_reports" ADD COLUMN IF NOT EXISTS "description" text;

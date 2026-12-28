@@ -72,7 +72,10 @@ import {
 import { AppSecurityError, sanitizeText, validateOrganizationInput, validateOrgSettingsInput, validateRecordPayload } from '../lib/validation.ts';
 import { logSecurityEvent } from '../lib/securityLogger.ts';
 import { isDevRoleSimulationEnabled } from '../middleware/auth.ts';
-import { ensureDefaultSaaSPlansSeeded } from './phase8BillingWorkflows.ts';
+import {
+  checkFeatureEntitlementAndQuota,
+  ensureDefaultSaaSPlansSeeded,
+} from './phase8BillingWorkflows.ts';
 import { upsertProductWorkflow } from './phase3Workflows.ts';
 import { getLaunchLegalConfig, resolveDefaultTrialDays } from '../config/launchConfig.ts';
 import { publishBusinessEvent } from './phase7AutomationEngine.ts';
@@ -1433,6 +1436,10 @@ export async function createWorkspaceRecord(
     return await upsertProductWorkflow(organizationId, actorUserId, actorEmail, rawPayload);
   }
 
+  if (entityType === 'invitation') {
+    await ensureDefaultSaaSPlansSeeded();
+  }
+
   try {
     return await db.transaction(async (tx) => {
       let created: any = null;
@@ -1864,6 +1871,51 @@ export async function createWorkspaceRecord(
           .returning();
         created = row;
       } else if (entityType === 'invitation') {
+        await tx.execute(
+          sql`SELECT id FROM organizations WHERE id = ${organizationId} FOR UPDATE`
+        );
+
+        const existingActiveOrPending = await (async () => {
+          const existingMemberRows = await tx
+            .select({ status: organizationMemberships.status })
+            .from(organizationMemberships)
+            .innerJoin(users, eq(organizationMemberships.userId, users.id))
+            .where(
+              and(
+                eq(organizationMemberships.organizationId, organizationId),
+                sql`lower(${users.email}) = ${validated.email}`
+              )
+            );
+          if (existingMemberRows.some((m) => m.status === 'active')) return true;
+          const nowTs = new Date();
+          const existingInvites = await tx
+            .select({ expiresAt: organizationInvitations.expiresAt })
+            .from(organizationInvitations)
+            .where(
+              and(
+                eq(organizationInvitations.organizationId, organizationId),
+                sql`lower(${organizationInvitations.email}) = ${validated.email}`,
+                eq(organizationInvitations.status, 'pending')
+              )
+            );
+          return existingInvites.some((inv) => inv.expiresAt && new Date(inv.expiresAt) > nowTs);
+        })();
+
+        // Enforce seat quota when reserving a net-new seat (status/subscription checks always run)
+        const quotaCheck = await checkFeatureEntitlementAndQuota(
+          organizationId,
+          'basic',
+          existingActiveOrPending ? undefined : 'team_members',
+          { executor: tx, skipSeed: true }
+        );
+        if (!quotaCheck.allowed) {
+          throw new AppSecurityError(
+            403,
+            quotaCheck.code || 'QUOTA_EXCEEDED',
+            quotaCheck.message || 'Team seat quota exceeded for the current subscription plan.'
+          );
+        }
+
         const crypto = await import('crypto');
         const token = crypto.randomBytes(32).toString('hex');
         const expiresAt = new Date();

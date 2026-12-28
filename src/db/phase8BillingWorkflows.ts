@@ -1,9 +1,11 @@
-import { and, asc, desc, eq, gte, inArray, lte, sql } from 'drizzle-orm';
+import crypto from 'crypto';
+import { and, asc, desc, eq, gt, gte, inArray, lte, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   auditLogs,
   notifications,
   organizationBillingProfiles,
+  organizationInvitations,
   organizationMemberships,
   organizations,
   organizationUsageAggregates,
@@ -309,13 +311,14 @@ export async function ensureDefaultSaaSPlansSeeded(): Promise<void> {
 }
 
 async function reconcileSubscriptionLifecycleState(
-  sub: typeof subscriptions.$inferSelect
+  sub: typeof subscriptions.$inferSelect,
+  queryExecutor: any = db
 ): Promise<typeof subscriptions.$inferSelect> {
   const now = new Date();
 
   // 1. Trial expiration check
   if (sub.status === 'trialing' && sub.trialEnd && now > new Date(sub.trialEnd)) {
-    const [expiredTrialSub] = await db
+    const [expiredTrialSub] = await queryExecutor
       .update(subscriptions)
       .set({
         status: 'expired',
@@ -326,7 +329,7 @@ async function reconcileSubscriptionLifecycleState(
       .returning();
 
     if (expiredTrialSub) {
-      await db.insert(saasSubscriptionAuditLogs).values({
+      await queryExecutor.insert(saasSubscriptionAuditLogs).values({
         organizationId: sub.organizationId,
         actorUserId: null,
         actorEmail: 'system@nexora.ai',
@@ -343,7 +346,7 @@ async function reconcileSubscriptionLifecycleState(
 
   // 2. Past-due grace period expiration check
   if (sub.status === 'past_due' && (!sub.gracePeriodEnd || now > new Date(sub.gracePeriodEnd))) {
-    const [expiredPastDueSub] = await db
+    const [expiredPastDueSub] = await queryExecutor
       .update(subscriptions)
       .set({
         status: 'expired',
@@ -354,7 +357,7 @@ async function reconcileSubscriptionLifecycleState(
       .returning();
 
     if (expiredPastDueSub) {
-      await db.insert(saasSubscriptionAuditLogs).values({
+      await queryExecutor.insert(saasSubscriptionAuditLogs).values({
         organizationId: sub.organizationId,
         actorUserId: null,
         actorEmail: 'system@nexora.ai',
@@ -376,13 +379,13 @@ async function reconcileSubscriptionLifecycleState(
     sub.currentPeriodEnd &&
     now > new Date(sub.currentPeriodEnd)
   ) {
-    const [freePlan] = await db
+    const [freePlan] = await queryExecutor
       .select()
       .from(saasPlans)
       .where(eq(saasPlans.key, 'free'))
       .limit(1);
 
-    const [endedSub] = await db
+    const [endedSub] = await queryExecutor
       .update(subscriptions)
       .set({
         status: 'cancelled',
@@ -397,7 +400,7 @@ async function reconcileSubscriptionLifecycleState(
       .returning();
 
     if (endedSub) {
-      await db
+      await queryExecutor
         .update(organizations)
         .set({ tier: freePlan ? freePlan.name : 'Free' })
         .where(eq(organizations.id, sub.organizationId));
@@ -732,30 +735,25 @@ export async function getOrgSubscriptionBundleWorkflow(
     };
   }
 
-  // 6. Team member count
-  const [{ memberCount }] = await db
-    .select({ memberCount: sql<number>`count(*)::int` })
-    .from(organizationMemberships)
-    .where(
-      and(
-        eq(organizationMemberships.organizationId, orgId),
-        eq(organizationMemberships.status, 'active')
-      )
-    );
+  // 6. Team member & seat reservation count (active members + unexpired pending invitations)
+  const seatSummary = await countOccupiedTeamSeats(orgId, db);
+  const memberCount = seatSummary.activeMembers;
+  const occupiedSeats = seatSummary.totalOccupied || 1;
+  const maxSeats = plan ? plan.maxUsers : 2;
 
   // 7. Calculate quota comparisons
   const quotas: UsageQuotaComparison[] = [
     {
       metric: 'team_members',
       label: 'Team Members / Seats',
-      used: Number(memberCount || 1),
-      limit: plan ? plan.maxUsers : 2,
+      used: occupiedSeats,
+      limit: maxSeats,
       percentage: Math.min(
         100,
-        Math.round(((memberCount || 1) / (plan ? plan.maxUsers : 2)) * 100)
+        Math.round((occupiedSeats / Math.max(1, maxSeats)) * 100)
       ),
-      isNearLimit: (memberCount || 1) >= (plan ? plan.maxUsers * 0.8 : 1.6),
-      isExceeded: (memberCount || 1) > (plan ? plan.maxUsers : 2),
+      isNearLimit: occupiedSeats >= maxSeats * 0.8,
+      isExceeded: occupiedSeats >= maxSeats,
       unit: 'seats',
     },
     {
@@ -2193,6 +2191,49 @@ function toSafeQuota(value: unknown, fallback: number): number {
   return Number.isFinite(num) && num >= 0 ? num : fallback;
 }
 
+export async function countOccupiedTeamSeats(
+  orgId: number,
+  queryExecutor: any = db
+): Promise<{ activeMembers: number; pendingInvitations: number; totalOccupied: number }> {
+  const [{ count: activeMemberCount }] = await queryExecutor
+    .select({ count: sql<number>`count(*)::int` })
+    .from(organizationMemberships)
+    .where(
+      and(
+        eq(organizationMemberships.organizationId, orgId),
+        eq(organizationMemberships.status, 'active')
+      )
+    );
+
+  const now = new Date();
+  const [{ count: pendingInvitationCount }] = await queryExecutor
+    .select({ count: sql<number>`count(*)::int` })
+    .from(organizationInvitations)
+    .where(
+      and(
+        eq(organizationInvitations.organizationId, orgId),
+        eq(organizationInvitations.status, 'pending'),
+        gt(organizationInvitations.expiresAt, now),
+        sql`NOT EXISTS (
+          SELECT 1
+          FROM organization_memberships om
+          INNER JOIN users u ON om.user_id = u.id
+          WHERE om.organization_id = ${orgId}
+            AND om.status = 'active'
+            AND lower(u.email) = lower(${organizationInvitations.email})
+        )`
+      )
+    );
+
+  const activeMembers = Number(activeMemberCount || 0);
+  const pendingInvitations = Number(pendingInvitationCount || 0);
+  return {
+    activeMembers,
+    pendingInvitations,
+    totalOccupied: activeMembers + pendingInvitations,
+  };
+}
+
 /**
  * Server-Authoritative Feature Entitlement and Quota Check
  * Returns whether action is permitted or blocked by subscription plan.
@@ -2200,7 +2241,8 @@ function toSafeQuota(value: unknown, fallback: number): number {
 export async function checkFeatureEntitlementAndQuota(
   orgId: number,
   featureKey: string,
-  requiredQuotaMetric?: 'ai_requests' | 'whatsapp_messages' | 'automation_executions' | 'marketing_campaigns' | 'team_members' | 'storage_mb'
+  requiredQuotaMetric?: 'ai_requests' | 'whatsapp_messages' | 'automation_executions' | 'marketing_campaigns' | 'team_members' | 'storage_mb',
+  options?: { executor?: any; skipSeed?: boolean }
 ): Promise<{
   allowed: boolean;
   code?: 'PLAN_UPGRADE_REQUIRED' | 'QUOTA_EXCEEDED' | 'SUBSCRIPTION_EXPIRED' | 'SUBSCRIPTION_SUSPENDED';
@@ -2220,10 +2262,13 @@ export async function checkFeatureEntitlementAndQuota(
     };
   }
 
-  await ensureDefaultSaaSPlansSeeded();
+  const queryExecutor = options?.executor ?? db;
+  if (!options?.skipSeed) {
+    await ensureDefaultSaaSPlansSeeded();
+  }
 
   // 0. Enforce organization suspension at the entitlement layer
-  const [orgRow] = await db
+  const [orgRow] = await queryExecutor
     .select({
       id: organizations.id,
       isSuspended: organizations.isSuspended,
@@ -2242,7 +2287,7 @@ export async function checkFeatureEntitlementAndQuota(
   }
 
   // 1. Fetch organization subscription
-  const [rawSub] = await db
+  const [rawSub] = await queryExecutor
     .select()
     .from(subscriptions)
     .where(eq(subscriptions.organizationId, orgId))
@@ -2276,7 +2321,7 @@ export async function checkFeatureEntitlementAndQuota(
 
     // Check trial expiration and past-due grace period BEFORE reconciling
     if (normalizedStatus === 'trialing' && (!rawSub.trialEnd || new Date() > new Date(rawSub.trialEnd))) {
-      await reconcileSubscriptionLifecycleState(rawSub);
+      await reconcileSubscriptionLifecycleState(rawSub, queryExecutor);
       const trialDays = resolveDefaultTrialDays();
       return {
         allowed: false,
@@ -2287,7 +2332,7 @@ export async function checkFeatureEntitlementAndQuota(
 
     if (normalizedStatus === 'past_due') {
       if (!rawSub.gracePeriodEnd || new Date() > new Date(rawSub.gracePeriodEnd)) {
-        await reconcileSubscriptionLifecycleState(rawSub);
+        await reconcileSubscriptionLifecycleState(rawSub, queryExecutor);
         return {
           allowed: false,
           code: 'SUBSCRIPTION_EXPIRED',
@@ -2303,10 +2348,10 @@ export async function checkFeatureEntitlementAndQuota(
       };
     }
 
-    const sub = await reconcileSubscriptionLifecycleState(rawSub);
+    const sub = await reconcileSubscriptionLifecycleState(rawSub, queryExecutor);
 
     if (sub.planId) {
-      [plan] = await db
+      [plan] = await queryExecutor
         .select()
         .from(saasPlans)
         .where(and(eq(saasPlans.id, sub.planId), eq(saasPlans.isActive, true)))
@@ -2314,7 +2359,7 @@ export async function checkFeatureEntitlementAndQuota(
     }
 
     if (!plan && sub.planName) {
-      [plan] = await db
+      [plan] = await queryExecutor
         .select()
         .from(saasPlans)
         .where(and(eq(saasPlans.name, sub.planName), eq(saasPlans.isActive, true)))
@@ -2324,7 +2369,7 @@ export async function checkFeatureEntitlementAndQuota(
 
   // Fallback to active Free plan record in DB for organizations without an active matched plan
   if (!plan) {
-    [plan] = await db
+    [plan] = await queryExecutor
       .select()
       .from(saasPlans)
       .where(and(eq(saasPlans.key, 'free'), eq(saasPlans.isActive, true)))
@@ -2382,7 +2427,7 @@ export async function checkFeatureEntitlementAndQuota(
   // 5. Quota validation if metric specified
   if (requiredQuotaMetric) {
     const period = getCurrentPeriodKey();
-    const [agg] = await db
+    const [agg] = await queryExecutor
       .select()
       .from(organizationUsageAggregates)
       .where(
@@ -2454,22 +2499,14 @@ export async function checkFeatureEntitlementAndQuota(
         };
       }
     } else if (requiredQuotaMetric === 'team_members') {
-      const [{ count }] = await db
-        .select({ count: sql<number>`count(*)::int` })
-        .from(organizationMemberships)
-        .where(
-          and(
-            eq(organizationMemberships.organizationId, orgId),
-            eq(organizationMemberships.status, 'active')
-          )
-        );
+      const { totalOccupied } = await countOccupiedTeamSeats(orgId, queryExecutor);
       const quota = toSafeQuota(effectivePlan.maxUsers, VERIFIED_FREE_PLAN_FALLBACK.maxUsers);
-      if (count >= quota) {
+      if (totalOccupied >= quota) {
         return {
           allowed: false,
           code: 'QUOTA_EXCEEDED',
-          message: `Your organization has reached the maximum seat capacity of ${quota} users on the ${effectivePlan.name} plan.`,
-          currentUsage: count,
+          message: `Your organization has reached the maximum seat capacity of ${quota} users (including active members and pending invitations) on the ${effectivePlan.name} plan.`,
+          currentUsage: totalOccupied,
           quota,
         };
       }
@@ -2498,6 +2535,48 @@ export async function checkFeatureEntitlementAndQuota(
 // 8. IDEMPOTENT WEBHOOK HANDLING WORKFLOW
 // ============================================================================
 
+function canonicalizeJsonForHash(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJsonForHash);
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      const child = record[key];
+      if (child !== undefined) {
+        sorted[key] = canonicalizeJsonForHash(child);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+function normalizeNonEmptyWebhookId(value: unknown): string | null {
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  const trimmed = String(value).trim();
+  return trimmed.length > 0 ? trimmed.slice(0, 255) : null;
+}
+
+export function deriveDeterministicWebhookEventId(
+  provider: 'razorpay' | 'stripe',
+  explicitEventId: string | undefined,
+  payload: Record<string, any>
+): string {
+  const explicit =
+    normalizeNonEmptyWebhookId(explicitEventId) ||
+    normalizeNonEmptyWebhookId(payload?.id) ||
+    normalizeNonEmptyWebhookId(payload?.event_id);
+  if (explicit) {
+    return explicit;
+  }
+
+  const canonicalJson = JSON.stringify(canonicalizeJsonForHash(payload));
+  const digest = crypto.createHash('sha256').update(canonicalJson).digest('hex');
+  return `${provider}_sha256_${digest}`;
+}
+
 export async function handlePaymentWebhookWorkflow(params: {
   provider: 'razorpay' | 'stripe';
   rawBody: string;
@@ -2524,18 +2603,18 @@ export async function handlePaymentWebhookWorkflow(params: {
   let payload: any;
   try {
     payload = JSON.parse(params.rawBody);
-  } catch (err) {
+  } catch {
     throw new AppSecurityError(400, 'INVALID_PAYLOAD', 'Malformed webhook JSON payload.');
   }
 
-  const eventId =
-    params.eventId ||
-    payload.id ||
-    payload.event_id ||
-    `${params.provider}_${Date.now()}_${Math.random()}`;
-  const eventType = payload.event || payload.type || 'payment.event';
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new AppSecurityError(400, 'INVALID_PAYLOAD', 'Webhook payload must be a JSON object.');
+  }
 
-  // 3. Check for existing event (Idempotency check)
+  const eventId = deriveDeterministicWebhookEventId(params.provider, params.eventId, payload);
+  const eventType = String(payload.event || payload.type || 'payment.event').trim() || 'payment.event';
+
+  // 3. Fast-path check for already processed event (do NOT short-circuit failed events)
   const [existingEvent] = await db
     .select()
     .from(saasWebhookEvents)
@@ -2547,7 +2626,7 @@ export async function handlePaymentWebhookWorkflow(params: {
     )
     .limit(1);
 
-  if (existingEvent) {
+  if (existingEvent && existingEvent.status === 'processed') {
     return {
       status: 'already_processed',
       eventId,
@@ -2557,21 +2636,23 @@ export async function handlePaymentWebhookWorkflow(params: {
   }
 
   // 4. Validate payment entity integrity before mutating state
-  const paymentEntity = payload.payload?.payment?.entity || payload.data?.object;
+  const paymentEntity =
+    payload.payload?.payment?.entity ||
+    payload.payload?.order?.entity ||
+    payload.data?.object;
   const orderId = paymentEntity?.order_id || paymentEntity?.id;
-  let matchedTx: typeof saasPaymentTransactions.$inferSelect | undefined;
+  let preMatchedTx: typeof saasPaymentTransactions.$inferSelect | undefined;
 
   if (orderId) {
-    [matchedTx] = await db
+    [preMatchedTx] = await db
       .select()
       .from(saasPaymentTransactions)
       .where(eq(saasPaymentTransactions.providerOrderId, orderId))
       .limit(1);
 
-    if (matchedTx) {
-      // Prevent organization ownership tampering in webhook notes
+    if (preMatchedTx) {
       const noteOrgId = paymentEntity?.notes?.organizationId;
-      if (noteOrgId !== undefined && Number(noteOrgId) !== matchedTx.organizationId) {
+      if (noteOrgId !== undefined && Number(noteOrgId) !== preMatchedTx.organizationId) {
         throw new AppSecurityError(
           400,
           'WEBHOOK_TENANT_MISMATCH',
@@ -2579,9 +2660,8 @@ export async function handlePaymentWebhookWorkflow(params: {
         );
       }
 
-      // Prevent payment amount tampering in webhook payload (amount in paise)
       if (paymentEntity?.amount !== undefined) {
-        const expectedPaise = Math.round(parseFloat(matchedTx.amount) * 100);
+        const expectedPaise = Math.round(parseFloat(preMatchedTx.amount) * 100);
         if (Number(paymentEntity.amount) !== expectedPaise) {
           throw new AppSecurityError(
             400,
@@ -2594,17 +2674,15 @@ export async function handlePaymentWebhookWorkflow(params: {
   }
 
   if (
-    (eventType === 'payment.captured' ||
-      eventType === 'order.paid' ||
-      eventType === 'payment_intent.succeeded') &&
-    matchedTx &&
-    matchedTx.status !== 'captured'
+    eventType === 'payment.captured' ||
+    eventType === 'order.paid' ||
+    eventType === 'payment_intent.succeeded'
   ) {
     await ensureDefaultSaaSPlansSeeded();
   }
 
   return await db.transaction(async (tx) => {
-    // 5. Record event as processed in database atomically
+    // 5. Atomically claim event in database inside transaction (rolls back on any failure)
     const [insertedEvent] = await tx
       .insert(saasWebhookEvents)
       .values({
@@ -2620,21 +2698,92 @@ export async function handlePaymentWebhookWorkflow(params: {
       })
       .returning();
 
-    if (!insertedEvent) {
-      return {
-        status: 'already_processed',
-        eventId,
-        idempotent: true,
-      };
+    let claimedEvent = insertedEvent;
+    if (!claimedEvent) {
+      // Allow atomic retry ONLY if the prior row explicitly recorded status = 'failed'
+      const [retriedEvent] = await tx
+        .update(saasWebhookEvents)
+        .set({
+          eventType,
+          payloadJson: params.rawBody,
+          signature: params.signature,
+          status: 'processed',
+          errorMessage: null,
+          processedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(saasWebhookEvents.provider, params.provider),
+            eq(saasWebhookEvents.eventId, eventId),
+            eq(saasWebhookEvents.status, 'failed')
+          )
+        )
+        .returning();
+
+      if (!retriedEvent) {
+        const [committedEvent] = await tx
+          .select({ processedAt: saasWebhookEvents.processedAt })
+          .from(saasWebhookEvents)
+          .where(
+            and(
+              eq(saasWebhookEvents.provider, params.provider),
+              eq(saasWebhookEvents.eventId, eventId)
+            )
+          )
+          .limit(1);
+
+        return {
+          status: 'already_processed',
+          eventId,
+          ...(committedEvent?.processedAt ? { processedAt: committedEvent.processedAt } : {}),
+          idempotent: true,
+        };
+      }
+      claimedEvent = retriedEvent;
     }
 
-    // 6. Handle event dispatch
+    // 6. Lock and re-read target transaction inside transaction to prevent concurrent double-activation
+    let matchedTx: typeof saasPaymentTransactions.$inferSelect | undefined;
+    if (orderId) {
+      await tx.execute(
+        sql`SELECT id FROM saas_payment_transactions WHERE provider_order_id = ${orderId} FOR UPDATE`
+      );
+      [matchedTx] = await tx
+        .select()
+        .from(saasPaymentTransactions)
+        .where(eq(saasPaymentTransactions.providerOrderId, orderId))
+        .limit(1);
+
+      if (matchedTx) {
+        const noteOrgId = paymentEntity?.notes?.organizationId;
+        if (noteOrgId !== undefined && Number(noteOrgId) !== matchedTx.organizationId) {
+          throw new AppSecurityError(
+            400,
+            'WEBHOOK_TENANT_MISMATCH',
+            'Webhook organizationId note does not match the transaction owner.'
+          );
+        }
+
+        if (paymentEntity?.amount !== undefined) {
+          const expectedPaise = Math.round(parseFloat(matchedTx.amount) * 100);
+          if (Number(paymentEntity.amount) !== expectedPaise) {
+            throw new AppSecurityError(
+              400,
+              'WEBHOOK_AMOUNT_MISMATCH',
+              'Webhook payment amount does not match the pending transaction amount.'
+            );
+          }
+        }
+      }
+    }
+
+    // 7. Handle event dispatch
     if (
       eventType === 'payment.captured' ||
       eventType === 'order.paid' ||
       eventType === 'payment_intent.succeeded'
     ) {
-      if (matchedTx && matchedTx.status !== 'captured') {
+      if (matchedTx && matchedTx.status !== 'captured' && matchedTx.status !== 'refunded') {
         let meta: Record<string, any> = {};
         try {
           meta = JSON.parse(matchedTx.metadataJson || '{}');
@@ -2764,7 +2913,7 @@ export async function handlePaymentWebhookWorkflow(params: {
       eventType === 'payment.failed' ||
       eventType === 'payment_intent.payment_failed'
     ) {
-      if (matchedTx) {
+      if (matchedTx && matchedTx.status === 'pending') {
         await tx
           .update(saasPaymentTransactions)
           .set({
@@ -2817,7 +2966,7 @@ export async function handlePaymentWebhookWorkflow(params: {
       }
     }
 
-    return { status: 'processed', eventId, idempotent: false };
+    return { status: 'processed', eventId: claimedEvent.eventId, idempotent: false };
   });
 }
 

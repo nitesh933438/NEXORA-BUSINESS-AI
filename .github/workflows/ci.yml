@@ -62,8 +62,43 @@ jobs:
         run: npm run db:verify-local
       - name: TypeScript check
         run: npm run check
-      - name: Create isolated test schema
-        run: npm run db:push:test
+      - name: Verify PostgreSQL 16 CI service version
+        run: |
+          node --input-type=module -e '
+            import pg from "pg";
+            const client = new pg.Client({ connectionString: process.env.DATABASE_URL, ssl: false });
+            await client.connect();
+            const res = await client.query("SELECT version()");
+            const ver = String(res.rows[0]?.version || "");
+            console.log("Isolated CI DB version:", ver);
+            await client.end();
+            if (!/PostgreSQL 16\b/.test(ver)) {
+              console.error("Expected isolated PostgreSQL 16 service, got:", ver);
+              process.exit(1);
+            }
+          '
+      - name: Pre-migration readiness check (isolated PostgreSQL 16)
+        run: npm run db:verify-pre-migration
+      - name: Apply sequential migrations 0000-0006 (isolated PostgreSQL 16)
+        run: npm run db:migrate
+      - name: Verify applied migrations and schema including 0006 (isolated PostgreSQL 16)
+        run: npm run db:verify-migrations
+      - name: Verify idempotent re-execution of migration 0006 (isolated PostgreSQL 16)
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import pg from "pg";
+            const client = new pg.Client({ connectionString: process.env.DATABASE_URL, ssl: false });
+            await client.connect();
+            const sqlText = fs.readFileSync("drizzle/0006_phase4d4_post_deploy_sync.sql", "utf8");
+            const stmts = sqlText.split("--> statement-breakpoint").map((s) => s.trim()).filter(Boolean);
+            for (const stmt of stmts) {
+              await client.query(stmt);
+            }
+            console.log("Verified idempotent re-execution of migration 0006 (" + stmts.length + " statements).");
+            await client.end();
+          '
+          npm run db:verify-migrations
       - name: Unit tests (23 files)
         run: npm run test:unit
       - name: Integration tests against isolated PostgreSQL (51 files)

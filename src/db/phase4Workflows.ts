@@ -29,7 +29,10 @@ import {
   validateTaskStatusInput,
 } from '../lib/validation.ts';
 import { logSecurityEvent } from '../lib/securityLogger.ts';
-import { checkFeatureEntitlementAndQuota } from './phase8BillingWorkflows.ts';
+import {
+  checkFeatureEntitlementAndQuota,
+  ensureDefaultSaaSPlansSeeded,
+} from './phase8BillingWorkflows.ts';
 import { publishBusinessEvent } from './phase7AutomationEngine.ts';
 import {
   computeEffectiveInvitationStatus,
@@ -2268,10 +2271,39 @@ export async function createTeamInvitationWorkflow(
     throw new AppSecurityError(403, 'ROLE_ESCALATION_FORBIDDEN', 'Cannot invite an owner.');
   }
 
-  // Enforce SaaS quota check for team_members before creating invitation
-  await checkFeatureEntitlementAndQuota(organizationId, 'basic', 'team_members');
+  // Ensure default SaaS plan catalog is seeded before opening locked transaction
+  await ensureDefaultSaaSPlansSeeded();
 
   return await db.transaction(async (tx) => {
+    // Lock parent organization row to serialize concurrent team seat allocations per tenant
+    const lockRes: any = await tx.execute(
+      sql`SELECT id FROM organizations WHERE id = ${organizationId} FOR UPDATE`
+    );
+    const lockedRows = Array.isArray(lockRes?.rows) ? lockRes.rows : [];
+    if (lockedRows.length === 0) {
+      throw new AppSecurityError(
+        404,
+        'ORGANIZATION_NOT_FOUND',
+        'Workspace organization was not found.'
+      );
+    }
+
+    // 0. Enforce active workspace/subscription status BEFORE duplicate/quota checks
+    const subscriptionStatusCheck = await checkFeatureEntitlementAndQuota(
+      organizationId,
+      'basic',
+      undefined,
+      { executor: tx, skipSeed: true }
+    );
+    if (!subscriptionStatusCheck.allowed) {
+      throw new AppSecurityError(
+        403,
+        subscriptionStatusCheck.code || 'SUBSCRIPTION_SUSPENDED',
+        subscriptionStatusCheck.message ||
+          'Subscription status does not allow creating team invitations.'
+      );
+    }
+
     // 1. Check if email already belongs to an active member of this organization
     const existingMemberRows = await tx
       .select({
@@ -2317,6 +2349,22 @@ export async function createTeamInvitationWorkflow(
         409,
         'INVITATION_ALREADY_PENDING',
         'An active pending invitation already exists for this email address in this workspace.'
+      );
+    }
+
+    // 3. Enforce team seat quota (active members + unexpired pending invitations) under lock
+    const seatQuotaCheck = await checkFeatureEntitlementAndQuota(
+      organizationId,
+      'basic',
+      'team_members',
+      { executor: tx, skipSeed: true }
+    );
+    if (!seatQuotaCheck.allowed) {
+      throw new AppSecurityError(
+        403,
+        seatQuotaCheck.code || 'QUOTA_EXCEEDED',
+        seatQuotaCheck.message ||
+          'Team seat quota exceeded for the current subscription plan.'
       );
     }
 

@@ -77,6 +77,23 @@ export const REQUIRED_PHASE_4D4_COLUMNS: ReadonlyArray<{ table: string; column: 
   { table: 'report_schedules', column: 'consecutive_failures' },
 ];
 
+export const REQUIRED_PHASE_4D4_POST_DEPLOY_SYNC_COLUMNS: ReadonlyArray<{
+  table: string;
+  column: string;
+}> = [
+  { table: 'audit_logs', column: 'actor_name' },
+  { table: 'audit_logs', column: 'action_category' },
+  { table: 'audit_logs', column: 'description' },
+  { table: 'audit_logs', column: 'old_values' },
+  { table: 'audit_logs', column: 'new_values' },
+  { table: 'audit_logs', column: 'request_id' },
+  { table: 'audit_logs', column: 'source' },
+  { table: 'audit_logs', column: 'ip_address' },
+  { table: 'audit_logs', column: 'user_agent' },
+  { table: 'audit_logs', column: 'status' },
+  { table: 'audit_logs', column: 'idempotency_key' },
+];
+
 export const REQUIRED_STOCK_TRANSFER_FOREIGN_KEYS = [
   'stock_transfer_items_organization_id_organizations_id_fk',
   'stock_transfer_items_stock_transfer_id_stock_transfers_id_fk',
@@ -155,11 +172,19 @@ export const REQUIRED_PHASE_5A1_INDEXES = [
   'account_deletion_requests_status_created_idx',
 ] as const;
 
+export const REQUIRED_PHASE_4D4_POST_DEPLOY_SYNC_INDEXES = [
+  'audit_logs_org_action_idx',
+  'audit_logs_org_entity_idx',
+  'audit_logs_org_category_idx',
+  'audit_logs_org_idempotency_uidx',
+] as const;
+
 export const ALL_REQUIRED_INDEXES = [
   ...REQUIRED_STOCK_TRANSFER_INDEXES,
   ...REQUIRED_PHASE_4C31_INDEXES,
   ...REQUIRED_PHASE_4D4_INDEXES,
   ...REQUIRED_PHASE_5A1_INDEXES,
+  ...REQUIRED_PHASE_4D4_POST_DEPLOY_SYNC_INDEXES,
 ] as const;
 
 export interface MigrationSafetyCheckResult {
@@ -988,6 +1013,7 @@ export function loadExpectedMigrations(
     '0003_attendance_shift_uniqueness',
     '0004_phase4d4_reporting_and_schedules',
     '0005_phase5a1_hardening',
+    KNOWN_MIGRATION_0006_TAG,
   ];
 
   for (const requiredTag of requiredTags) {
@@ -1167,12 +1193,12 @@ export async function verifyProductionMigrations(
     }
   }
 
-  // 2b. Verify required additive columns exist across employees, saved_reports, report_schedules, report_executions
+  // 2b. Verify required additive columns exist across employees, saved_reports, report_schedules, report_executions, and audit_logs
   const columnCheckResult = await queryExecutor(`
     SELECT table_name, column_name
     FROM information_schema.columns
     WHERE table_schema = 'public'
-      AND table_name IN ('employees', 'saved_reports', 'report_schedules', 'report_executions')
+      AND table_name IN ('employees', 'saved_reports', 'report_schedules', 'report_executions', 'audit_logs')
   `);
   const foundColumnKeys = new Set(
     (columnCheckResult?.rows ?? []).map(
@@ -1184,12 +1210,13 @@ export async function verifyProductionMigrations(
   const requiredColumnSpecs: Array<{ table: string; column: string }> = [
     { table: 'employees', column: 'shift_id' },
     ...REQUIRED_PHASE_4D4_COLUMNS,
+    ...REQUIRED_PHASE_4D4_POST_DEPLOY_SYNC_COLUMNS,
   ];
 
   const missingColumns: string[] = [];
   for (const spec of requiredColumnSpecs) {
     const fq = `${spec.table}.${spec.column}`;
-    if (!foundColumnKeys.has(fq) && !foundColumnKeys.has(spec.column)) {
+    if (!foundColumnKeys.has(fq)) {
       missingColumns.push(`public.${fq}`);
     }
   }

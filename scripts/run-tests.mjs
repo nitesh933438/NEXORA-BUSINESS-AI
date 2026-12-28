@@ -79,6 +79,7 @@ export const INTEGRATION_TESTS = [
   'tests/phase5b4-remediation.test.ts',
   'tests/phase5c-beta-validation.test.ts',
   'tests/phase5d-live-verification-gate.test.ts',
+  'tests/phase6BillingQuotaWebhookRemediation.test.ts',
   'tests/phase7-automation.test.ts',
   'tests/phase8-billing.test.ts',
   'tests/phase9-superadmin.test.ts',

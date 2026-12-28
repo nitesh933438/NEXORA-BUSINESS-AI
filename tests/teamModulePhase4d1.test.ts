@@ -13,8 +13,11 @@ import {
   organizationMemberships,
   organizations,
   rolesPermissions,
+  saasPlans,
+  subscriptions,
   users,
 } from '../src/db/schema.ts';
+import { ensureDefaultSaaSPlansSeeded } from '../src/db/phase8BillingWorkflows.ts';
 import { setTokenVerifierForTesting } from '../src/middleware/auth.ts';
 import { resetRateLimitBucketsForTesting } from '../src/middleware/rateLimit.ts';
 import {
@@ -195,6 +198,39 @@ describe('PHASE 4D-1 (F-012): Team Module & API Completion Security Suite', () =
     orgBId = orgB.id;
     createdOrgIds.push(orgBId);
 
+    // Seed active Enterprise subscriptions matching orgA/orgB declared tier ('Enterprise')
+    // so multi-member & invitation workflow tests have the appropriate Enterprise seat quota.
+    await ensureDefaultSaaSPlansSeeded();
+    const [enterprisePlan] = await db
+      .select()
+      .from(saasPlans)
+      .where(eq(saasPlans.key, 'enterprise'));
+    assert.ok(enterprisePlan, 'Expected enterprise plan to be seeded');
+    const now = new Date();
+    const periodEnd = new Date(now.getTime() + 30 * 86_400_000);
+    await db.insert(subscriptions).values([
+      {
+        organizationId: orgAId,
+        planId: enterprisePlan.id,
+        planName: enterprisePlan.name,
+        status: 'active',
+        billingCycle: 'monthly',
+        renewsAt: periodEnd.toISOString(),
+        currentPeriodStart: now,
+        currentPeriodEnd: periodEnd,
+      },
+      {
+        organizationId: orgBId,
+        planId: enterprisePlan.id,
+        planName: enterprisePlan.name,
+        status: 'active',
+        billingCycle: 'monthly',
+        renewsAt: periodEnd.toISOString(),
+        currentPeriodStart: now,
+        currentPeriodEnd: periodEnd,
+      },
+    ]);
+
     // Seed role permissions for Org A & Org B
     // Owner & Admin: full team access; Manager: canView only; Employee: no team view access
     for (const targetOrgId of [orgAId, orgBId]) {
@@ -337,6 +373,9 @@ describe('PHASE 4D-1 (F-012): Team Module & API Completion Security Suite', () =
       await db
         .delete(rolesPermissions)
         .where(inArray(rolesPermissions.organizationId, createdOrgIds));
+      await db
+        .delete(subscriptions)
+        .where(inArray(subscriptions.organizationId, createdOrgIds));
       await db
         .delete(organizations)
         .where(inArray(organizations.id, createdOrgIds));

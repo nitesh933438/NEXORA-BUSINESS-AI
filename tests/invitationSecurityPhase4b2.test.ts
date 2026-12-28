@@ -9,9 +9,13 @@ import { db } from '../src/db/index.ts';
 import {
   organizationInvitations,
   organizationMemberships,
+  organizations,
   rolesPermissions,
+  saasPlans,
+  subscriptions,
   users,
 } from '../src/db/schema.ts';
+import { ensureDefaultSaaSPlansSeeded } from '../src/db/phase8BillingWorkflows.ts';
 
 let server: Server;
 let baseUrl = '';
@@ -154,6 +158,45 @@ before(async () => {
       status: 'active',
     });
   }
+
+  // Provision active Enterprise subscription for Org A so security tests with 4+ active
+  // members & multiple test invitations focus on authorization/token security rather than Free's 2-seat cap.
+  await ensureDefaultSaaSPlansSeeded();
+  const [enterprisePlan] = await db
+    .select()
+    .from(saasPlans)
+    .where(eq(saasPlans.key, 'enterprise'));
+  assert.ok(enterprisePlan, 'Expected enterprise plan to be seeded');
+  const now = new Date();
+  const periodEnd = new Date(now.getTime() + 30 * 86_400_000);
+  await db
+    .update(organizations)
+    .set({ tier: enterprisePlan.name })
+    .where(eq(organizations.id, orgAId));
+  await db
+    .insert(subscriptions)
+    .values({
+      organizationId: orgAId,
+      planId: enterprisePlan.id,
+      planName: enterprisePlan.name,
+      status: 'active',
+      billingCycle: 'monthly',
+      renewsAt: periodEnd.toISOString(),
+      currentPeriodStart: now,
+      currentPeriodEnd: periodEnd,
+    })
+    .onConflictDoUpdate({
+      target: subscriptions.organizationId,
+      set: {
+        planId: enterprisePlan.id,
+        planName: enterprisePlan.name,
+        status: 'active',
+        billingCycle: 'monthly',
+        renewsAt: periodEnd.toISOString(),
+        currentPeriodStart: now,
+        currentPeriodEnd: periodEnd,
+      },
+    });
 });
 
 after(async () => {

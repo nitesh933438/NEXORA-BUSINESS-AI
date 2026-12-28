@@ -27,6 +27,7 @@ import {
   WorkflowNode,
   WorkflowEdge,
 } from '../src/db/phase7AutomationEngine.ts';
+import { ensureDefaultSaaSPlansSeeded } from '../src/db/phase8BillingWorkflows.ts';
 import { and, eq } from 'drizzle-orm';
 
 let server: Server;
@@ -487,6 +488,7 @@ test('Test 7: Failed step exhausts retry limit and moves to Dead-Letter Queue (D
 // TEST 8: AI Workflow Generator Endpoint produces validated draft (Never auto-activates)
 // ----------------------------------------------------------------------------
 test('Test 8: AI Workflow Generator returns structured preview and remains disabled draft', async () => {
+  await ensureDefaultSaaSPlansSeeded();
   const [professionalPlan] = await db
     .select()
     .from(saasPlans)

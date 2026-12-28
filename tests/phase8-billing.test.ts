@@ -409,10 +409,43 @@ test('Phase 8 - 7: Usage metering tracks metrics and enforces server-side plan q
   const allowedCheck = await checkFeatureEntitlementAndQuota(orgAId, 'ai_assistant_full', 'ai_requests');
   assert.equal(allowedCheck.allowed, true);
 
-  // Test restricted feature: Org B (not on Enterprise) cannot use dedicated manager or custom webhook
-  const restrictedCheck = await checkFeatureEntitlementAndQuota(orgBId, 'custom_webhooks');
-  assert.equal(restrictedCheck.allowed, false);
-  assert.equal(restrictedCheck.code, 'PLAN_UPGRADE_REQUIRED');
+  // Starter receives Basic AI (500 requests) but not the Full AI Suite.
+  await ensureDefaultSaaSPlansSeeded();
+  const [starterPlan] = await db.select().from(saasPlans).where(eq(saasPlans.key, 'starter')).limit(1);
+  const [freePlan] = await db.select().from(saasPlans).where(eq(saasPlans.key, 'free')).limit(1);
+  const [originalOrgBSubscription] = await db
+    .select()
+    .from(subscriptions)
+    .where(eq(subscriptions.organizationId, orgBId))
+    .limit(1);
+  assert.ok(starterPlan && freePlan && originalOrgBSubscription);
+
+  try {
+    await db.update(subscriptions)
+      .set({ planId: starterPlan.id, planName: starterPlan.name, status: 'active' })
+      .where(eq(subscriptions.organizationId, orgBId));
+
+    const starterBasic = await checkFeatureEntitlementAndQuota(orgBId, 'ai_assistant_basic', 'ai_requests');
+    assert.equal(starterBasic.allowed, true);
+    assert.equal(starterBasic.quota, undefined);
+
+    const starterFull = await checkFeatureEntitlementAndQuota(orgBId, 'ai_assistant_full', 'ai_requests');
+    assert.equal(starterFull.allowed, false);
+    assert.equal(starterFull.code, 'PLAN_UPGRADE_REQUIRED');
+
+    // Professional / Enterprise-only features remain restricted on Starter.
+    const restrictedCheck = await checkFeatureEntitlementAndQuota(orgBId, 'custom_webhooks');
+    assert.equal(restrictedCheck.allowed, false);
+    assert.equal(restrictedCheck.code, 'PLAN_UPGRADE_REQUIRED');
+  } finally {
+    await db.update(subscriptions)
+      .set({
+        planId: originalOrgBSubscription.planId,
+        planName: originalOrgBSubscription.planName,
+        status: originalOrgBSubscription.status,
+      })
+      .where(eq(subscriptions.organizationId, orgBId));
+  }
 });
 
 test('Phase 8 - 8: Cross-tenant isolation prevents Org B from accessing Org A billing data', async () => {

@@ -511,10 +511,22 @@ test('Test 8: AI entitlements block Free and Starter full-suite generation while
   });
 
   try {
-    // Free has no AI entitlement.
+    // Free has no AI entitlement for chat or workflow generation.
     await db.update(subscriptions)
       .set({ planId: freePlan.id, planName: freePlan.name, status: 'active' })
       .where(eq(subscriptions.organizationId, orgAId));
+
+    const freeChatRes = await fetch(`${baseUrl}/api/organizations/${orgAId}/ai/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-token-owner-a',
+      },
+      body: JSON.stringify({ message: 'Summarize this workspace.' }),
+    });
+    assert.equal(freeChatRes.status, 403);
+    assert.equal((await freeChatRes.json()).code, 'PLAN_UPGRADE_REQUIRED');
+
     const freeRes = await generateRequest();
     assert.equal(freeRes.status, 403);
     assert.equal((await freeRes.json()).code, 'PLAN_UPGRADE_REQUIRED');

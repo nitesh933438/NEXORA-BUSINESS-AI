@@ -123,6 +123,9 @@ export const PlansComparisonView: React.FC<PlansComparisonViewProps> = ({
         {parsedPlans.map((item) => {
           const { plan, isCurrent, isRecommended } = item;
           const isFree = plan.key === ('free' as PlanKey) || !item.requiresPaidCheckout;
+          const hasAiEntitlement = (plan.features || []).some(
+            (feature) => feature === 'ai_assistant_basic' || feature === 'ai_assistant_full'
+          );
 
           return (
             <Card
@@ -192,7 +195,7 @@ export const PlansComparisonView: React.FC<PlansComparisonViewProps> = ({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-slate-500 dark:text-slate-400">AI Requests / mo</span>
                     <span className="font-mono tabular-nums font-semibold text-slate-900 dark:text-white">
-                      {plan.aiRequestsQuota.toLocaleString()}
+                      {hasAiEntitlement ? plan.aiRequestsQuota.toLocaleString() : 'Not included'}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-2">

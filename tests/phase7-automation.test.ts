@@ -12,6 +12,8 @@ import {
   automationJobs,
   automationWorkflows,
   organizationMemberships,
+  saasPlans,
+  subscriptions,
   organizations,
   users,
 } from '../src/db/schema.ts';
@@ -485,6 +487,17 @@ test('Test 7: Failed step exhausts retry limit and moves to Dead-Letter Queue (D
 // TEST 8: AI Workflow Generator Endpoint produces validated draft (Never auto-activates)
 // ----------------------------------------------------------------------------
 test('Test 8: AI Workflow Generator returns structured preview and remains disabled draft', async () => {
+  const [professionalPlan] = await db
+    .select()
+    .from(saasPlans)
+    .where(eq(saasPlans.key, 'professional'))
+    .limit(1);
+  assert.ok(professionalPlan, 'Professional plan must be seeded for the Full AI workflow test');
+  await db
+    .update(subscriptions)
+    .set({ planId: professionalPlan.id, planName: professionalPlan.name, status: 'active' })
+    .where(eq(subscriptions.organizationId, orgAId));
+
   const aiRes = await fetch(`${baseUrl}/api/organizations/${orgAId}/automation/ai/generate`, {
     method: 'POST',
     headers: {

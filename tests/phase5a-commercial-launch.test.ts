@@ -424,9 +424,10 @@ test('Phase 5A.5: Expired trial, feature gating, usage quotas, and disabled paid
       set: { aiRequests: 9999 },
     });
 
-  const quotaCheck = await checkFeatureEntitlementAndQuota(orgBId, 'basic', 'ai_requests');
-  assert.equal(quotaCheck.allowed, false);
-  assert.equal(quotaCheck.code, 'QUOTA_EXCEEDED');
+  const freeAiCheck = await checkFeatureEntitlementAndQuota(orgBId, 'ai_assistant_basic', 'ai_requests');
+  assert.equal(freeAiCheck.allowed, false);
+  assert.equal(freeAiCheck.code, 'PLAN_UPGRADE_REQUIRED');
+  assert.equal(freeAiCheck.feature, 'ai_assistant_basic');
 
   // 5d. Expired trial enforcement on Org A
   const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000);

@@ -73,7 +73,7 @@ export const DEFAULT_SAAS_PLANS: Array<{
     currency: 'INR',
     trialDays: 0,
     maxUsers: 2,
-    aiRequestsQuota: 50,
+    aiRequestsQuota: 0,
     aiTokensQuota: 25000,
     whatsappMessagesQuota: 0,
     automationExecutionsQuota: 50,
@@ -2177,7 +2177,7 @@ export async function recordUsageMetricWorkflow(
 const VERIFIED_FREE_PLAN_FALLBACK = {
   name: 'Free',
   maxUsers: 2,
-  aiRequestsQuota: 50,
+  aiRequestsQuota: 0,
   aiTokensQuota: 25000,
   whatsappMessagesQuota: 0,
   automationExecutionsQuota: 50,

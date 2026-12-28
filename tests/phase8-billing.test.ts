@@ -580,6 +580,47 @@ test('Phase 8 - 13 (SEC-01): Missing plans and empty feature lists fail closed w
   assert.equal(freeFullAi.allowed, false);
   assert.equal(freeFullAi.code, 'PLAN_UPGRADE_REQUIRED');
 
+  // Starter grants Core AI with the configured 500-request monthly quota, but not Full AI.
+  await ensureDefaultSaaSPlansSeeded();
+  const [starterPlan] = await db
+    .select()
+    .from(saasPlans)
+    .where(eq(saasPlans.key, 'starter'))
+    .limit(1);
+  assert.ok(starterPlan);
+  const [starterOrg] = await db
+    .insert(organizations)
+    .values({
+      name: `Starter AI Entitlement ${Date.now()}`,
+      slug: `starter-ai-${Date.now()}`,
+      currency: 'INR',
+    })
+    .returning();
+  const [starterSub] = await db
+    .insert(subscriptions)
+    .values({
+      organizationId: starterOrg.id,
+      planId: starterPlan.id,
+      planName: starterPlan.name,
+      billingCycle: 'monthly',
+      status: 'active',
+      amount: starterPlan.monthlyPrice,
+      currency: starterPlan.currency,
+      renewsAt: new Date(Date.now() + 86400000 * 30).toISOString(),
+    })
+    .returning();
+  try {
+    const starterBasicAi = await checkFeatureEntitlementAndQuota(starterOrg.id, 'ai_assistant_basic', 'ai_requests');
+    assert.equal(starterBasicAi.allowed, true);
+    assert.equal(starterBasicAi.quota, 500);
+    const starterFullAi = await checkFeatureEntitlementAndQuota(starterOrg.id, 'ai_assistant_full');
+    assert.equal(starterFullAi.allowed, false);
+    assert.equal(starterFullAi.code, 'PLAN_UPGRADE_REQUIRED');
+  } finally {
+    await db.delete(subscriptions).where(eq(subscriptions.id, starterSub.id));
+    await db.delete(organizations).where(eq(organizations.id, starterOrg.id));
+  }
+
   // 3. A plan with an empty features list ('[]') must deny feature access
   const [emptyFeaturePlan] = await db
     .insert(saasPlans)

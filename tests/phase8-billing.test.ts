@@ -443,6 +443,17 @@ test('Phase 8 - 7: Usage metering tracks metrics and enforces server-side plan q
       .where(eq(subscriptions.organizationId, orgBId));
     assert.equal(starterPlan.aiRequestsQuota, 500);
 
+    // Start from a known in-quota usage value so this assertion is deterministic.
+    await db.insert(organizationUsageAggregates).values({
+      organizationId: orgBId,
+      period,
+      aiRequests: 0,
+      aiTokens: 0,
+    }).onConflictDoUpdate({
+      target: [organizationUsageAggregates.organizationId, organizationUsageAggregates.period],
+      set: { aiRequests: 0 },
+    });
+
     const starterBasic = await checkFeatureEntitlementAndQuota(orgBId, 'ai_assistant_basic', 'ai_requests');
     assert.equal(starterBasic.allowed, true);
 

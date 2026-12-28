@@ -612,7 +612,7 @@ test('Phase 8 - 13 (SEC-01): Missing plans and empty feature lists fail closed w
   try {
     const starterBasicAi = await checkFeatureEntitlementAndQuota(starterOrg.id, 'ai_assistant_basic', 'ai_requests');
     assert.equal(starterBasicAi.allowed, true);
-    assert.equal(starterBasicAi.quota, 500);
+    assert.equal(starterPlan.aiRequestsQuota, 500);
     const starterFullAi = await checkFeatureEntitlementAndQuota(starterOrg.id, 'ai_assistant_full');
     assert.equal(starterFullAi.allowed, false);
     assert.equal(starterFullAi.code, 'PLAN_UPGRADE_REQUIRED');

@@ -420,18 +420,50 @@ test('Phase 8 - 7: Usage metering tracks metrics and enforces server-side plan q
     .limit(1);
   assert.ok(starterPlan && freePlan && originalOrgBSubscription);
 
+  const period = getCurrentPeriodKey();
+  const [originalUsage] = await db.select().from(organizationUsageAggregates).where(
+    and(
+      eq(organizationUsageAggregates.organizationId, orgBId),
+      eq(organizationUsageAggregates.period, period)
+    )
+  ).limit(1);
+
   try {
+    // Free has no Basic AI entitlement.
+    await db.update(subscriptions)
+      .set({ planId: freePlan.id, planName: freePlan.name, status: 'active' })
+      .where(eq(subscriptions.organizationId, orgBId));
+    const freeBasic = await checkFeatureEntitlementAndQuota(orgBId, 'ai_assistant_basic', 'ai_requests');
+    assert.equal(freeBasic.allowed, false);
+    assert.equal(freeBasic.code, 'PLAN_UPGRADE_REQUIRED');
+
+    // Starter includes Basic AI (500 requests) but not Full AI.
     await db.update(subscriptions)
       .set({ planId: starterPlan.id, planName: starterPlan.name, status: 'active' })
       .where(eq(subscriptions.organizationId, orgBId));
+    assert.equal(starterPlan.aiRequestsQuota, 500);
 
     const starterBasic = await checkFeatureEntitlementAndQuota(orgBId, 'ai_assistant_basic', 'ai_requests');
     assert.equal(starterBasic.allowed, true);
-    assert.equal(starterBasic.quota, undefined);
 
     const starterFull = await checkFeatureEntitlementAndQuota(orgBId, 'ai_assistant_full', 'ai_requests');
     assert.equal(starterFull.allowed, false);
     assert.equal(starterFull.code, 'PLAN_UPGRADE_REQUIRED');
+
+    // Exhaust Starter's monthly AI allowance and verify server-side quota enforcement.
+    await db.insert(organizationUsageAggregates).values({
+      organizationId: orgBId,
+      period,
+      aiRequests: starterPlan.aiRequestsQuota,
+      aiTokens: 0,
+    }).onConflictDoUpdate({
+      target: [organizationUsageAggregates.organizationId, organizationUsageAggregates.period],
+      set: { aiRequests: starterPlan.aiRequestsQuota },
+    });
+    const starterExhausted = await checkFeatureEntitlementAndQuota(orgBId, 'ai_assistant_basic', 'ai_requests');
+    assert.equal(starterExhausted.allowed, false);
+    assert.equal(starterExhausted.code, 'QUOTA_EXCEEDED');
+    assert.equal(starterExhausted.quota, 500);
 
     // Professional / Enterprise-only features remain restricted on Starter.
     const restrictedCheck = await checkFeatureEntitlementAndQuota(orgBId, 'custom_webhooks');
@@ -445,6 +477,20 @@ test('Phase 8 - 7: Usage metering tracks metrics and enforces server-side plan q
         status: originalOrgBSubscription.status,
       })
       .where(eq(subscriptions.organizationId, orgBId));
+
+    if (originalUsage) {
+      await db.update(organizationUsageAggregates)
+        .set({ aiRequests: originalUsage.aiRequests })
+        .where(and(
+          eq(organizationUsageAggregates.organizationId, orgBId),
+          eq(organizationUsageAggregates.period, period)
+        ));
+    } else {
+      await db.delete(organizationUsageAggregates).where(and(
+        eq(organizationUsageAggregates.organizationId, orgBId),
+        eq(organizationUsageAggregates.period, period)
+      ));
+    }
   }
 });
 

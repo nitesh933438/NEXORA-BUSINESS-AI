@@ -5876,7 +5876,7 @@ export function createApp(options: CreateAppOptions = {}) {
         }
 
         // Phase 8: Enforce Plan Quota on AI Requests
-        const quotaCheck = await checkFeatureEntitlementAndQuota(orgId, 'ai_assistant_full', 'ai_requests');
+        const quotaCheck = await checkFeatureEntitlementAndQuota(orgId, 'ai_assistant_basic', 'ai_requests');
         if (!quotaCheck.allowed) {
           return res.status(403).json({
             error: quotaCheck.message,
@@ -7441,7 +7441,39 @@ export function createApp(options: CreateAppOptions = {}) {
         const access = await verifyTenantAccess(user.id, orgId, 'automation', 'edit', req.devRequestedRoleSimulation);
         if (!access.allowed) return res.status(access.statusCode).json({ error: access.reason });
 
+        // Workflow generation is part of the Full AI + Visual Automation suite.
+        const aiEntitlement = await checkFeatureEntitlementAndQuota(orgId, 'ai_assistant_full', 'ai_requests');
+        if (!aiEntitlement.allowed) {
+          return res.status(403).json({
+            error: aiEntitlement.message,
+            code: aiEntitlement.code,
+            feature: aiEntitlement.feature,
+            requiredPlan: aiEntitlement.requiredPlan,
+            quota: aiEntitlement.quota,
+            currentUsage: aiEntitlement.currentUsage,
+          });
+        }
+        const automationEntitlement = await checkFeatureEntitlementAndQuota(orgId, 'visual_automation');
+        if (!automationEntitlement.allowed) {
+          return res.status(403).json({
+            error: automationEntitlement.message,
+            code: automationEntitlement.code,
+            feature: automationEntitlement.feature,
+            requiredPlan: automationEntitlement.requiredPlan,
+          });
+        }
+
         const draftWorkflow = await generateWorkflowWithAi(orgId, prompt, process.env.GEMINI_API_KEY);
+        recordUsageMetricWorkflow(orgId, {
+          metric: 'ai_requests',
+          quantity: 1,
+          metadata: { userId: user.id, source: 'workflow_generator' },
+        }).catch((err) =>
+          console.error(
+            '[AI_METERING_ERROR]',
+            JSON.stringify(formatSafeErrorForLog(err, { orgId, userId: user.id }))
+          )
+        );
         res.json(draftWorkflow);
       } catch (error) {
         handleControllerError(res, error, 'Failed to generate workflow with AI.');

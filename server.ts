@@ -5876,7 +5876,7 @@ export function createApp(options: CreateAppOptions = {}) {
         }
 
         // Phase 8: Enforce Plan Quota on AI Requests
-        const quotaCheck = await checkFeatureEntitlementAndQuota(orgId, 'ai_assistant_full', 'ai_requests');
+        const quotaCheck = await checkFeatureEntitlementAndQuota(orgId, 'ai_assistant_basic', 'ai_requests');
         if (!quotaCheck.allowed) {
           return res.status(403).json({
             error: quotaCheck.message,
@@ -7441,7 +7441,33 @@ export function createApp(options: CreateAppOptions = {}) {
         const access = await verifyTenantAccess(user.id, orgId, 'automation', 'edit', req.devRequestedRoleSimulation);
         if (!access.allowed) return res.status(access.statusCode).json({ error: access.reason });
 
+        // AI workflow generation belongs to the Full AI Suite (Professional / Enterprise).
+        const quotaCheck = await checkFeatureEntitlementAndQuota(orgId, 'ai_assistant_full', 'ai_requests');
+        if (!quotaCheck.allowed) {
+          return res.status(403).json({
+            error: quotaCheck.message,
+            code: quotaCheck.code,
+            feature: quotaCheck.feature,
+            requiredPlan: quotaCheck.requiredPlan,
+            quota: quotaCheck.quota,
+            currentUsage: quotaCheck.currentUsage,
+          });
+        }
+
         const draftWorkflow = await generateWorkflowWithAi(orgId, prompt, process.env.GEMINI_API_KEY);
+
+        // Meter only successful AI generation requests.
+        recordUsageMetricWorkflow(orgId, {
+          metric: 'ai_requests',
+          quantity: 1,
+          metadata: { userId: user.id, source: 'automation_ai_generate' },
+        }).catch((err) =>
+          console.error(
+            '[AI_METERING_ERROR]',
+            JSON.stringify(formatSafeErrorForLog(err, { orgId, userId: user.id }))
+          )
+        );
+
         res.json(draftWorkflow);
       } catch (error) {
         handleControllerError(res, error, 'Failed to generate workflow with AI.');

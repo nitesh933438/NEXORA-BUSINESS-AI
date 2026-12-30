@@ -469,7 +469,7 @@ test('Phase 4D-4.2 #5: Production migration & zero-cost scheduler deployment art
   assert.match(schedulerWorkflow, /cancel-in-progress:\s*false/);
 
   const dockerfile = fs.readFileSync(path.join(root, 'Dockerfile'), 'utf8');
-  assert.match(dockerfile, /COPY --from=build \/app\/drizzle \.\/drizzle/);
+  assert.match(dockerfile, /COPY --from=build (?:--chown=node:node )?\/app\/drizzle \.\/drizzle/);
 
   const envExample = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
   assert.match(envExample, /^WORKER_CRON_SECRET=$/m);

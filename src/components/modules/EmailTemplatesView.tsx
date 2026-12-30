@@ -320,7 +320,7 @@ export const EmailTemplatesView: React.FC<EmailTemplatesViewProps> = ({
   const handleSendTestEmail = async () => {
     if (!activeOrg?.id || !selectedTemplate || !permissions.canEdit || isSendingTestEmail) return;
     const recipient = testEmailRecipient.trim();
-    if (!recipient || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(recipient)) {
+    if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
       setErrorMsg('Enter a valid recipient email address.');
       return;
     }

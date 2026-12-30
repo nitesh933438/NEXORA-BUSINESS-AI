@@ -715,7 +715,7 @@ test('8. Persists sanitized HTML on POST/PUT, blocks XSS payloads, supports sear
   assert.ok(actions.includes('EMAIL_TEMPLATE_DELETED'));
 });
 
-test('9. Automation send_email safely sanitizes matched email template HTML', async () => {
+test('9. Automation send_email delivers sanitized workspace template through Resend', async () => {
   await db.insert(emailTemplates).values({
     organizationId: orgAId,
     name: 'Automation Alert Template',
@@ -724,28 +724,57 @@ test('9. Automation send_email safely sanitizes matched email template HTML', as
     category: 'transactional',
   });
 
-  const stepRes = await executeControlledAction(
-    orgAId,
-    1,
-    1,
-    {
-      id: 'email-step',
-      type: 'action',
-      label: 'Send Customer Email',
-      position: { x: 0, y: 0 },
-      config: {
-        actionType: 'send_email',
-        templateName: 'Automation Alert Template',
-        messageTemplate: 'Order processed for {{name}}',
-      },
-    },
-    { name: '<script>evil()</script>', email: 'cust@acme.example' },
-    { dryRun: false }
-  );
+  const previousApiKey = process.env.RESEND_API_KEY;
+  const previousFrom = process.env.EMAIL_FROM;
+  process.env.RESEND_API_KEY = 're_test_only_key';
+  process.env.EMAIL_FROM = 'NEXORA Test <noreply@nexora.test>';
+  let requestBody: Record<string, any> | undefined;
+  let requestHeaders: Headers | undefined;
 
-  assert.equal(stepRes.status, 'completed');
-  assert.equal(/<script>/i.test(stepRes.output.bodyHtml || ''), false);
-  assert.ok((stepRes.output.bodyHtml || '').includes('&lt;script&gt;evil()&lt;/script&gt;'));
+  try {
+    const stepRes = await executeControlledAction(
+      orgAId,
+      1,
+      1,
+      {
+        id: 'email-step',
+        type: 'action',
+        label: 'Send Customer Email',
+        position: { x: 0, y: 0 },
+        config: {
+          actionType: 'send_email',
+          templateName: 'Automation Alert Template',
+          messageTemplate: 'Order processed for {{name}}',
+        },
+      },
+      { name: '<script>evil()</script>', email: 'cust@acme.example' },
+      {
+        dryRun: false,
+        emailFetch: async (_url, init) => {
+          requestBody = JSON.parse(String(init?.body));
+          requestHeaders = new Headers(init?.headers);
+          return new Response(JSON.stringify({ id: 're_test_message_123' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        },
+      }
+    );
+
+    assert.equal(stepRes.status, 'completed');
+    assert.equal(stepRes.output.provider, 'resend');
+    assert.equal(stepRes.output.providerMessageId, 're_test_message_123');
+    assert.equal(requestBody?.to?.[0], 'cust@acme.example');
+    assert.equal(/<script>/i.test(String(requestBody?.html || '')), false);
+    assert.ok(String(requestBody?.html || '').includes('&lt;script&gt;evil()&lt;/script&gt;'));
+    assert.ok(requestHeaders?.get('Idempotency-Key')?.includes('nexora-email-'));
+    assert.equal(requestHeaders?.get('Authorization'), 'Bearer re_test_only_key');
+  } finally {
+    if (previousApiKey === undefined) delete process.env.RESEND_API_KEY;
+    else process.env.RESEND_API_KEY = previousApiKey;
+    if (previousFrom === undefined) delete process.env.EMAIL_FROM;
+    else process.env.EMAIL_FROM = previousFrom;
+  }
 });
 
 test('10. EmailTemplatesView & MarketingModuleView mount cleanly with sandboxed preview, RBAC guards, and UI hygiene', () => {

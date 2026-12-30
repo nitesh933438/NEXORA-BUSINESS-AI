@@ -153,6 +153,8 @@ export const EmailTemplatesView: React.FC<EmailTemplatesViewProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
   const [isPreviewLoading, setIsPreviewLoading] = useState<boolean>(false);
+  const [testEmailRecipient, setTestEmailRecipient] = useState<string>(userProfile?.email || '');
+  const [isSendingTestEmail, setIsSendingTestEmail] = useState<boolean>(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [sanitizationNotice, setSanitizationNotice] = useState<string | null>(null);
@@ -312,6 +314,31 @@ export const EmailTemplatesView: React.FC<EmailTemplatesViewProps> = ({
       setErrorMsg(err?.message || 'Failed to generate safe server preview.');
     } finally {
       setIsPreviewLoading(false);
+    }
+  };
+
+  const handleSendTestEmail = async () => {
+    if (!activeOrg?.id || !selectedTemplate || !permissions.canEdit || isSendingTestEmail) return;
+    const recipient = testEmailRecipient.trim();
+    if (!recipient || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(recipient)) {
+      setErrorMsg('Enter a valid recipient email address.');
+      return;
+    }
+    if (!window.confirm(`Send a test email for "${selectedTemplate.name}" to ${recipient}?`)) return;
+
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setIsSendingTestEmail(true);
+    try {
+      const data = await apiRequest(
+        `/organizations/${activeOrg.id}/email-templates/${selectedTemplate.id}/send-test`,
+        { method: 'POST', body: { to: recipient } }
+      );
+      setSuccessMsg(`Test email accepted by ${data?.provider || 'email provider'} for ${recipient}. Message ID: ${data?.messageId || 'unavailable'}.`);
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Failed to send test email.');
+    } finally {
+      setIsSendingTestEmail(false);
     }
   };
 
@@ -808,6 +835,30 @@ export const EmailTemplatesView: React.FC<EmailTemplatesViewProps> = ({
                     >
                       {isCreating ? 'Create Template' : 'Save Changes'}
                     </Button>
+                  )}
+                  {!isCreating && selectedTemplate && permissions.canEdit && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="email"
+                        value={testEmailRecipient}
+                        onChange={(e) => setTestEmailRecipient(e.target.value)}
+                        maxLength={254}
+                        placeholder="Test recipient email"
+                        aria-label="Test email recipient"
+                        className="w-48 max-w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                      />
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        loading={isSendingTestEmail}
+                        disabled={!testEmailRecipient.trim()}
+                        onClick={() => void handleSendTestEmail()}
+                        leftIcon={<Mail className="w-3.5 h-3.5" />}
+                      >
+                        Send Test Email
+                      </Button>
+                    </div>
                   )}
                 </div>
               </div>

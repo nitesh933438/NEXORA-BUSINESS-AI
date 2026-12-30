@@ -997,7 +997,10 @@ export function loadExpectedMigrations(
       );
     }
 
-    const sqlContent = fs.readFileSync(sqlFilePath).toString();
+    const sqlContent = fs
+      .readFileSync(sqlFilePath, 'utf8')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n');
     const hash = crypto.createHash('sha256').update(sqlContent).digest('hex');
 
     expected.push({

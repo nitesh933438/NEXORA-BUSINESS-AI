@@ -33,6 +33,7 @@ import {
   whatsappTemplates,
 } from './schema.ts';
 import { AppSecurityError, sanitizeText } from '../lib/validation.ts';
+import { sendEmailWithResend } from '../lib/emailDelivery.ts';
 import { sendSystemNotificationWorkflow, sendWhatsAppMessageWorkflow } from './phase6Workflows.ts';
 import { interpolateSafeEmailTemplate } from '../lib/emailTemplates.ts';
 import {
@@ -1885,7 +1886,7 @@ export async function executeControlledAction(
   workflowId: number,
   node: WorkflowNode,
   payload: Record<string, any>,
-  options?: { dryRun?: boolean; approvedByUserId?: number; approvalId?: number }
+  options?: { dryRun?: boolean; approvedByUserId?: number; approvalId?: number; emailFetch?: typeof fetch }
 ): Promise<{
   status: 'completed' | 'waiting_approval';
   output: Record<string, any>;
@@ -2052,7 +2053,6 @@ export async function executeControlledAction(
         sanitizeText(node.label || 'Automated Notification', 150);
       let renderedBodyHtml: string | undefined;
 
-      // Verify optional email template belongs to organization and render safely
       if (node.config?.templateName) {
         const [matchedTemplate] = await db
           .select()
@@ -2063,36 +2063,73 @@ export async function executeControlledAction(
               eq(emailTemplates.name, node.config.templateName)
             )
           );
-        if (matchedTemplate) {
-          const safeRendered = interpolateSafeEmailTemplate({
-            subject: matchedTemplate.subject,
-            bodyHtml: matchedTemplate.bodyHtml,
-            variables: payload,
-            fallbackToSamples: false,
-          });
-          if (!node.config?.subject && safeRendered.subject) {
-            subject = safeRendered.subject;
-          }
-          renderedBodyHtml = safeRendered.html;
+        if (!matchedTemplate) {
+          throw new AppSecurityError(404, 'EMAIL_TEMPLATE_NOT_FOUND', 'The selected email template was not found in this workspace.');
         }
+        const safeRendered = interpolateSafeEmailTemplate({
+          subject: matchedTemplate.subject,
+          bodyHtml: matchedTemplate.bodyHtml,
+          variables: payload,
+          fallbackToSamples: false,
+        });
+        if (!node.config?.subject && safeRendered.subject) subject = safeRendered.subject;
+        renderedBodyHtml = safeRendered.html;
       }
 
-      const customerId = payload.customerId || (payload.entityType === 'customer' ? Number(payload.id) : null);
-      if (customerId && Number.isFinite(Number(customerId))) {
-        const [cust] = await db
+      const rawCustomerId = payload.customerId || (payload.entityType === 'customer' ? Number(payload.id) : null);
+      let customer: typeof customers.$inferSelect | undefined;
+      if (rawCustomerId !== null && rawCustomerId !== undefined && rawCustomerId !== '') {
+        const customerId = Number(rawCustomerId);
+        if (!Number.isSafeInteger(customerId) || customerId <= 0) {
+          throw new AppSecurityError(400, 'INVALID_EMAIL_CUSTOMER', 'A valid customer ID is required.');
+        }
+        const [matchedCustomer] = await db
           .select()
           .from(customers)
-          .where(and(eq(customers.id, Number(customerId)), eq(customers.organizationId, organizationId)));
-        if (cust) {
-          await db.insert(auditLogs).values({
-            organizationId,
-            actorEmail: 'automation@nexora.ai',
-            action: 'EMAIL_SENT',
-            entityType: 'customer',
-            entityId: String(cust.id),
-            metadataJson: JSON.stringify({ subject, description: messageText }),
-          });
+          .where(and(eq(customers.id, customerId), eq(customers.organizationId, organizationId)));
+        if (!matchedCustomer) {
+          throw new AppSecurityError(404, 'EMAIL_CUSTOMER_NOT_FOUND', 'The customer was not found in this workspace.');
         }
+        customer = matchedCustomer;
+      }
+
+      const recipientEmail = typeof payload.email === 'string' ? payload.email.trim() : customer?.email?.trim();
+      if (!recipientEmail) {
+        throw new AppSecurityError(400, 'EMAIL_RECIPIENT_REQUIRED', 'A valid recipient email or workspace customer ID is required.');
+      }
+
+      const escapedMessage = messageText
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+        .replace(/\n/g, '<br>');
+      const html = renderedBodyHtml ?? `<p>${escapedMessage}</p>`;
+      const delivery = await sendEmailWithResend(
+        {
+          to: recipientEmail,
+          subject,
+          html,
+          text: messageText,
+          idempotencyKey: `nexora-email-${organizationId}-${executionId}-${sanitizeText(node.id, 80)}`,
+        },
+        options?.emailFetch
+      );
+
+      if (customer) {
+        await db.insert(auditLogs).values({
+          organizationId,
+          actorEmail: 'automation@nexora.ai',
+          action: 'EMAIL_SENT',
+          entityType: 'customer',
+          entityId: String(customer.id),
+          metadataJson: JSON.stringify({
+            subject,
+            provider: delivery.provider,
+            providerMessageId: delivery.messageId,
+          }),
+        });
       }
 
       return {
@@ -2100,9 +2137,9 @@ export async function executeControlledAction(
         output: {
           actionType: 'send_email',
           subject,
-          message: messageText,
-          ...(renderedBodyHtml !== undefined ? { bodyHtml: renderedBodyHtml } : {}),
-          recipientEmail: payload.email || 'customer@workspace.org',
+          provider: delivery.provider,
+          providerMessageId: delivery.messageId,
+          recipientEmail,
         },
       };
     }

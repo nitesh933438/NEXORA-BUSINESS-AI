@@ -618,10 +618,10 @@ test('11. CSV export neutralizes spreadsheet formula injection', () => {
 });
 
 test('12. Header notification integration uses workspace/user scoping and live mark-read endpoints', () => {
-  const appShellSource = fs.readFileSync(
-    path.resolve(process.cwd(), 'src/components/AppShell.tsx'),
-    'utf8'
-  );
+  const appShellSource = fs
+    .readFileSync(path.resolve(process.cwd(), 'src/components/AppShell.tsx'), 'utf8')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
 
   // Must use strict user+org scoping and fail-closed permissions in header
   assert.ok(appShellSource.includes('scopeNotificationsForUserAndOrg('));

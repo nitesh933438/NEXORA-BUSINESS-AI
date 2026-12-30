@@ -24,6 +24,7 @@ import {
   organizations,
   platformSettings,
   products,
+  stockTransferItems,
   quotations,
   tasks,
 } from '../src/db/schema.ts';
@@ -72,6 +73,7 @@ async function cleanPhase4e3b1Tables() {
   await db.delete(automationTriggers);
   await db.delete(automationWorkflows);
   await db.delete(inventoryTransactions);
+  await db.delete(stockTransferItems);
   await db.delete(orderItems);
   await db.delete(quotations);
   await db.delete(orders);

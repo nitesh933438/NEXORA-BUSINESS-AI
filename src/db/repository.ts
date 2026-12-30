@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { randomUUID } from 'node:crypto';
 import { db, ensureAdditiveSchemaReconciled } from './index.ts';
 import {
   parseAndValidateLeaveDatesStrict,
@@ -360,7 +361,7 @@ export async function createOrganizationForUser(
           .replace(/^-|-$/g, '')
           .slice(0, 48) +
         '-' +
-        Math.floor(10000 + Math.random() * 90000);
+        randomUUID().replace(/-/g, '').slice(0, 12);
 
       const [org] = await tx
         .insert(organizations)

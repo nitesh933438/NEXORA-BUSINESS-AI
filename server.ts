@@ -232,6 +232,8 @@ import {
   parseStrictPositiveIntegerId,
   updateNotificationPreferencesWorkflow,
 } from './src/db/notificationsWorkflows.ts';
+import { interpolateSafeEmailTemplate } from './src/lib/emailTemplates.ts';
+import { sendEmailWithResend } from './src/lib/emailDelivery.ts';
 import {
   createEmailTemplateWorkflow,
   deleteEmailTemplateWorkflow,
@@ -4295,6 +4297,70 @@ export function createApp(options: CreateAppOptions = {}) {
         res.json(result);
       } catch (error) {
         handleControllerError(res, error, 'Failed to preview email template.');
+      }
+    }
+  );
+
+  app.post(
+    '/api/organizations/:orgId/email-templates/:templateId/send-test',
+    mutationApiLimiter,
+    requireAuth,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const orgId = parseStrictPositiveEmailTemplateInt(
+          req.params.orgId,
+          'organization ID',
+          'INVALID_ORG_ID'
+        );
+        const templateId = parseStrictPositiveEmailTemplateInt(req.params.templateId);
+        const user = await getOrCreateUser(req.user!.uid, req.user!.email || 'user@nexora-os.io');
+        const access = await verifyTenantAccess(
+          user.id,
+          orgId,
+          'marketing-campaigns',
+          'edit',
+          req.devRequestedRoleSimulation
+        );
+        if (!access.allowed) return res.status(access.statusCode).json({ error: access.reason });
+
+        if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+          return res.status(400).json({ error: 'Test email payload must be a JSON object.' });
+        }
+        const recipient = normalizeEmail(
+          typeof req.body.to === 'string' ? req.body.to : ''
+        );
+        if (!isValidEmail(recipient) || recipient.length > 254) {
+          return res.status(400).json({ error: 'A valid test recipient email address is required.' });
+        }
+
+        const { template } = await getEmailTemplateDetailWorkflow(orgId, templateId);
+        const rendered = interpolateSafeEmailTemplate({
+          subject: template.subject,
+          bodyHtml: template.bodyHtml,
+          variables: {
+            recipientEmail: recipient,
+            userEmail: req.user!.email || user.email,
+            name: user.fullName || 'Test Recipient',
+          },
+          fallbackToSamples: true,
+        });
+        if (!rendered.subject || !rendered.html) {
+          return res.status(400).json({ error: 'The selected email template has no sendable subject or body.' });
+        }
+
+        const delivery = await sendEmailWithResend({
+          to: recipient,
+          subject: rendered.subject,
+          html: rendered.html,
+          idempotencyKey: `nexora-test-email-${orgId}-${templateId}-${crypto.randomUUID()}`,
+        });
+        res.json({
+          success: true,
+          provider: delivery.provider,
+          messageId: delivery.messageId,
+        });
+      } catch (error) {
+        handleControllerError(res, error, 'Failed to send test email.');
       }
     }
   );

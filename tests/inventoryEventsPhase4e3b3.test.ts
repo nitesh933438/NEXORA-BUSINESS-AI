@@ -25,6 +25,7 @@ import {
   organizations,
   platformSettings,
   products,
+  stockTransferItems,
   purchaseOrderItems,
   purchaseOrders,
   purchaseReturns,
@@ -94,6 +95,7 @@ async function cleanPhase4e3b3Tables() {
   await db.delete(warehouses);
   await db.delete(orderItems);
   await db.delete(orders);
+  await db.delete(stockTransferItems);
   await db.delete(products);
   await db.delete(customers);
   await db.delete(notifications);

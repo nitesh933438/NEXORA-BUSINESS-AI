@@ -338,6 +338,7 @@ test('Phase 5E.2 (Tests 1, 2, 3, 4, 5, 9, 10): First recovery succeeds with veri
           migrationsFolder: tempDrizzleDir,
           targetProductionHash: simulatedProductionHash,
           allowCustomTargetHashForUnitTestOnly: true,
+          expectedCurrent0004Hash: expectedCurrentHash,
           simulateWriteFailureForTesting: true,
         });
       },
@@ -368,6 +369,7 @@ test('Phase 5E.2 (Tests 1, 2, 3, 4, 5, 9, 10): First recovery succeeds with veri
       migrationsFolder: tempDrizzleDir,
       targetProductionHash: simulatedProductionHash,
       allowCustomTargetHashForUnitTestOnly: true,
+      expectedCurrent0004Hash: expectedCurrentHash,
     });
     assert.equal(firstRecovery.alreadyRecovered, false);
     assert.equal(firstRecovery.restored0004Hash, simulatedProductionHash);
@@ -400,6 +402,7 @@ test('Phase 5E.2 (Tests 1, 2, 3, 4, 5, 9, 10): First recovery succeeds with veri
       migrationsFolder: tempDrizzleDir,
       targetProductionHash: simulatedProductionHash,
       allowCustomTargetHashForUnitTestOnly: true,
+      expectedCurrent0004Hash: expectedCurrentHash,
     });
     assert.equal(secondRecovery.alreadyRecovered, true);
     assert.equal(secondRecovery.restored0004Hash, simulatedProductionHash);

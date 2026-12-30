@@ -81,6 +81,7 @@ async function cleanReportingState() {
 }
 
 test.before(async () => {
+  process.env.NODE_ENV = 'test';
   await bootstrapWorkspace();
 
   setTokenVerifierForTesting(async (token) => {

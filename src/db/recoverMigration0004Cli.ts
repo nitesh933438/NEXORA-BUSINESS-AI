@@ -264,6 +264,7 @@ export function executeMigration0004RecoveryCli(
     migrationsFolder?: string;
     allowCustomTargetHashForUnitTestOnly?: boolean;
     customTargetHashForUnitTestOnly?: string;
+    expectedCurrent0004HashForUnitTestOnly?: string;
   }
 ): Migration0004RecoveryExecutionResult & {
   matchedCommitShas: string[];
@@ -300,6 +301,7 @@ export function executeMigration0004RecoveryCli(
     migrationsFolder: options?.migrationsFolder,
     targetProductionHash: targetHash,
     allowCustomTargetHashForUnitTestOnly: options?.allowCustomTargetHashForUnitTestOnly,
+    expectedCurrent0004Hash: options?.expectedCurrent0004HashForUnitTestOnly,
   });
 
   return {

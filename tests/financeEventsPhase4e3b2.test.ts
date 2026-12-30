@@ -31,6 +31,7 @@ import {
   payments,
   platformSettings,
   products,
+  stockTransferItems,
   quotations,
   saasBillingInvoiceItems,
   saasBillingInvoices,
@@ -98,6 +99,7 @@ async function cleanPhase4e3b2Tables() {
   await db.delete(orderItems);
   await db.delete(orders);
   await db.delete(customers);
+  await db.delete(stockTransferItems);
   await db.delete(products);
   await db.delete(notifications);
   await db.delete(tasks);

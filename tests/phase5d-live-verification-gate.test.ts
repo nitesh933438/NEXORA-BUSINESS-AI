@@ -66,19 +66,19 @@ test('Phase 5D.1: Migration 0004 integrity guard never weakens hash verification
   assert.ok(mig0004, 'Migration 0004 must exist in drizzle/meta/_journal.json');
   assert.equal(
     mig0004.hash,
-    KNOWN_MIGRATION_0004_CURRENT_REPO_HASH,
-    'Current repository 0004 SQL file hash must match KNOWN_MIGRATION_0004_CURRENT_REPO_HASH'
+    KNOWN_MIGRATION_0004_PRODUCTION_RECORDED_HASH,
+    'Current repository 0004 SQL file must match the immutable production-recorded version'
   );
 
-  const sql0004 = fs.readFileSync(
-    path.join(migrationsFolder, `${KNOWN_MIGRATION_0004_TAG}.sql`),
-    'utf8'
-  );
+  const sql0004 = fs
+    .readFileSync(path.join(migrationsFolder, `${KNOWN_MIGRATION_0004_TAG}.sql`), 'utf8')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
   const safety = inspectMigrationSafety(sql0004, KNOWN_MIGRATION_0004_TAG);
   assert.equal(safety.safe, true);
   assert.equal(safety.violations.length, 0);
 
-  // Verify pre-migration readiness strictly FAILS CLOSED when production DB has recorded 06a132... while repo has 47021d...
+  // Verify pre-migration readiness strictly FAILS CLOSED when the database has the historical 47021... hash while the repository is restored to 06a132...
   await assert.rejects(
     async () => {
       await verifyPreMigrationReadiness(async (sqlText: string) => {
@@ -101,7 +101,7 @@ test('Phase 5D.1: Migration 0004 integrity guard never weakens hash verification
               created_at: m.when,
               hash:
                 m.tag === KNOWN_MIGRATION_0004_TAG
-                  ? KNOWN_MIGRATION_0004_PRODUCTION_RECORDED_HASH
+                  ? KNOWN_MIGRATION_0004_CURRENT_REPO_HASH
                   : m.hash,
             })),
           };
@@ -119,13 +119,13 @@ test('Phase 5D.1: Migration 0004 integrity guard never weakens hash verification
     'verifyPreMigrationReadiness must never weaken hash verification when 0004 hash drifts'
   );
 
-  // Verify candidate validator rejects non-matching content and never guesses
+  // Verify the restored repository migration is the exact production-recorded candidate.
   const candidateCheck = verifyHistoricalMigrationFileCandidate(
     sql0004,
     KNOWN_MIGRATION_0004_PRODUCTION_RECORDED_HASH
   );
-  assert.equal(candidateCheck.matchesTargetHash, false);
-  assert.equal(candidateCheck.computedHash, KNOWN_MIGRATION_0004_CURRENT_REPO_HASH);
+  assert.equal(candidateCheck.matchesTargetHash, true);
+  assert.equal(candidateCheck.computedHash, KNOWN_MIGRATION_0004_PRODUCTION_RECORDED_HASH);
   assert.equal(candidateCheck.targetHash, KNOWN_MIGRATION_0004_PRODUCTION_RECORDED_HASH);
   assert.equal(candidateCheck.safe, true);
 
@@ -239,9 +239,20 @@ test('Phase 5E.2 (Tests 1, 2, 3, 4, 5, 9, 10): First recovery succeeds with veri
     const file0006Path = path.join(tempDrizzleDir, `${KNOWN_MIGRATION_0006_TAG}.sql`);
     const journalPath = path.join(tempDrizzleDir, 'meta', '_journal.json');
 
-    const original0004Buf = fs.readFileSync(file0004Path);
-    const originalJournalBuf = fs.readFileSync(journalPath);
-    const current0004Sql = original0004Buf.toString('utf8');
+    const current0004Sql = fs
+      .readFileSync(file0004Path, 'utf8')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n');
+    const original0004Buf = Buffer.from(current0004Sql, 'utf8');
+
+    // Build the pre-recovery fixture: six immutable journal entries and no existing 0006.
+    const fixtureJournal = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+    fixtureJournal.entries = fixtureJournal.entries.slice(0, 6);
+    const originalJournalBuf = Buffer.from(JSON.stringify(fixtureJournal, null, 2), 'utf8');
+    fs.writeFileSync(journalPath, originalJournalBuf);
+    fs.rmSync(file0006Path, { force: true });
+    fs.writeFileSync(file0004Path, original0004Buf);
+    const expectedCurrentHash = crypto.createHash('sha256').update(original0004Buf).digest('hex');
 
     // Construct a verified historical 0004 candidate Buffer (without the post-deploy report_executions columns/ALTERs)
     const simulatedHistorical0004Sql = current0004Sql
@@ -267,7 +278,7 @@ test('Phase 5E.2 (Tests 1, 2, 3, 4, 5, 9, 10): First recovery succeeds with veri
     assert.throws(
       () => {
         applyVerifiedMigration0004Recovery({
-          historical0004Sql: original0004Buf,
+          historical0004Sql: Buffer.from(`${current0004Sql}\n-- wrong candidate\n`, 'utf8'),
           migrationsFolder: tempDrizzleDir,
         });
       },
@@ -287,6 +298,7 @@ test('Phase 5E.2 (Tests 1, 2, 3, 4, 5, 9, 10): First recovery succeeds with veri
           migrationsFolder: tempDrizzleDir,
           targetProductionHash: simulatedProductionHash,
           allowCustomTargetHashForUnitTestOnly: true,
+          expectedCurrent0004Hash: expectedCurrentHash,
         });
       },
       (err: Error) => {
@@ -307,6 +319,7 @@ test('Phase 5E.2 (Tests 1, 2, 3, 4, 5, 9, 10): First recovery succeeds with veri
           migrationsFolder: tempDrizzleDir,
           targetProductionHash: simulatedProductionHash,
           allowCustomTargetHashForUnitTestOnly: true,
+          expectedCurrent0004Hash: expectedCurrentHash,
         });
       },
       (err: Error) => {
@@ -358,7 +371,7 @@ test('Phase 5E.2 (Tests 1, 2, 3, 4, 5, 9, 10): First recovery succeeds with veri
     });
     assert.equal(firstRecovery.alreadyRecovered, false);
     assert.equal(firstRecovery.restored0004Hash, simulatedProductionHash);
-    assert.equal(firstRecovery.previous0004Hash, KNOWN_MIGRATION_0004_CURRENT_REPO_HASH);
+    assert.equal(firstRecovery.previous0004Hash, expectedCurrentHash);
     assert.equal(firstRecovery.addedStatementsCount, 2);
     assert.equal(firstRecovery.created0006Tag, KNOWN_MIGRATION_0006_TAG);
     assert.equal(firstRecovery.journalEntriesCount, 7);
@@ -556,10 +569,10 @@ test('Phase 5E.2 (Tests 11, 12, 13): Ambiguous historical candidates are rejecte
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nexora-p5e2-cli-'));
 
   try {
-    const current0004Sql = fs.readFileSync(
-      path.join(realDrizzleDir, `${KNOWN_MIGRATION_0004_TAG}.sql`),
-      'utf8'
-    );
+    const current0004Sql = fs
+      .readFileSync(path.join(realDrizzleDir, `${KNOWN_MIGRATION_0004_TAG}.sql`), 'utf8')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n');
     const historical0004Sql = current0004Sql
       .replace(
         'ALTER TABLE "report_executions" ADD COLUMN IF NOT EXISTS "artifact_expires_at" timestamp;\n--> statement-breakpoint\n',
@@ -570,17 +583,29 @@ test('Phase 5E.2 (Tests 11, 12, 13): Ambiguous historical candidates are rejecte
         ''
       );
     const historicalHash = crypto.createHash('sha256').update(historical0004Sql).digest('hex');
+    const expectedCurrentHash = crypto.createHash('sha256').update(current0004Sql).digest('hex');
     const candidateFilePath = path.join(tempRoot, 'recovered_0004.sql');
     fs.writeFileSync(candidateFilePath, historical0004Sql, 'utf8');
 
+    const preparePreRecoveryFixture = (dir: string) => {
+      fs.cpSync(realDrizzleDir, dir, { recursive: true });
+      const journalPath = path.join(dir, 'meta', '_journal.json');
+      const journal = JSON.parse(fs.readFileSync(journalPath, 'utf8'));
+      journal.entries = journal.entries.slice(0, 6);
+      fs.writeFileSync(journalPath, JSON.stringify(journal, null, 2), 'utf8');
+      fs.rmSync(path.join(dir, `${KNOWN_MIGRATION_0006_TAG}.sql`), { force: true });
+      fs.writeFileSync(path.join(dir, `${KNOWN_MIGRATION_0004_TAG}.sql`), current0004Sql, 'utf8');
+    };
+
     // Run CLI with --from-file <path>
     const dirA = path.join(tempRoot, 'drizzleA');
-    fs.cpSync(realDrizzleDir, dirA, { recursive: true });
+    preparePreRecoveryFixture(dirA);
     const resSpace = executeMigration0004RecoveryCli(['--from-file', candidateFilePath], {
       cwd: tempRoot,
       migrationsFolder: dirA,
       allowCustomTargetHashForUnitTestOnly: true,
       customTargetHashForUnitTestOnly: historicalHash,
+      expectedCurrent0004HashForUnitTestOnly: expectedCurrentHash,
     });
     assert.equal(resSpace.sourceMode, 'from-file');
     assert.equal(resSpace.restored0004Hash, historicalHash);
@@ -588,12 +613,13 @@ test('Phase 5E.2 (Tests 11, 12, 13): Ambiguous historical candidates are rejecte
 
     // Run CLI with --from-file=<path>
     const dirB = path.join(tempRoot, 'drizzleB');
-    fs.cpSync(realDrizzleDir, dirB, { recursive: true });
+    preparePreRecoveryFixture(dirB);
     const resEquals = executeMigration0004RecoveryCli([`--from-file=${candidateFilePath}`], {
       cwd: tempRoot,
       migrationsFolder: dirB,
       allowCustomTargetHashForUnitTestOnly: true,
       customTargetHashForUnitTestOnly: historicalHash,
+      expectedCurrent0004HashForUnitTestOnly: expectedCurrentHash,
     });
     assert.equal(resEquals.sourceMode, 'from-file');
     assert.equal(resEquals.restored0004Hash, historicalHash);
@@ -604,7 +630,13 @@ test('Phase 5E.2 (Tests 11, 12, 13): Ambiguous historical candidates are rejecte
     const gitRepoDir = path.join(tempRoot, 'repo');
     const gitWorktreeDir = path.join(tempRoot, 'worktree');
     fs.mkdirSync(gitRepoDir, { recursive: true });
-    fs.cpSync(realDrizzleDir, path.join(gitRepoDir, 'drizzle'), { recursive: true });
+    const gitDrizzleDir = path.join(gitRepoDir, 'drizzle');
+    fs.cpSync(realDrizzleDir, gitDrizzleDir, { recursive: true });
+    const gitJournalPath = path.join(gitDrizzleDir, 'meta', '_journal.json');
+    const gitJournal = JSON.parse(fs.readFileSync(gitJournalPath, 'utf8'));
+    gitJournal.entries = gitJournal.entries.slice(0, 6);
+    fs.writeFileSync(gitJournalPath, JSON.stringify(gitJournal, null, 2), 'utf8');
+    fs.rmSync(path.join(gitDrizzleDir, `${KNOWN_MIGRATION_0006_TAG}.sql`), { force: true });
 
     execFileSync('git', ['init'], { cwd: gitRepoDir, stdio: 'ignore' });
     execFileSync('git', ['config', 'user.email', 'test@nexora.ai'], {
@@ -612,6 +644,10 @@ test('Phase 5E.2 (Tests 11, 12, 13): Ambiguous historical candidates are rejecte
       stdio: 'ignore',
     });
     execFileSync('git', ['config', 'user.name', 'Nexora Test'], {
+      cwd: gitRepoDir,
+      stdio: 'ignore',
+    });
+    execFileSync('git', ['config', 'core.autocrlf', 'false'], {
       cwd: gitRepoDir,
       stdio: 'ignore',
     });
@@ -655,6 +691,7 @@ test('Phase 5E.2 (Tests 11, 12, 13): Ambiguous historical candidates are rejecte
       migrationsFolder: path.join(gitWorktreeDir, 'drizzle'),
       allowCustomTargetHashForUnitTestOnly: true,
       customTargetHashForUnitTestOnly: historicalHash,
+      expectedCurrent0004HashForUnitTestOnly: expectedCurrentHash,
     });
     assert.equal(cliFromWorktree.sourceMode, 'git-history');
     assert.equal(cliFromWorktree.restored0004Hash, historicalHash);

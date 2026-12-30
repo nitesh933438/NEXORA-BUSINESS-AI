@@ -155,6 +155,7 @@ export const EmailTemplatesView: React.FC<EmailTemplatesViewProps> = ({
   const [isPreviewLoading, setIsPreviewLoading] = useState<boolean>(false);
   const [testEmailRecipient, setTestEmailRecipient] = useState<string>(userProfile?.email || '');
   const [isSendingTestEmail, setIsSendingTestEmail] = useState<boolean>(false);
+  const [confirmTestEmail, setConfirmTestEmail] = useState<boolean>(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [sanitizationNotice, setSanitizationNotice] = useState<string | null>(null);
@@ -324,8 +325,12 @@ export const EmailTemplatesView: React.FC<EmailTemplatesViewProps> = ({
       setErrorMsg('Enter a valid recipient email address.');
       return;
     }
-    if (!window.confirm(`Send a test email for "${selectedTemplate.name}" to ${recipient}?`)) return;
+    if (!confirmTestEmail) {
+      setConfirmTestEmail(true);
+      return;
+    }
 
+    setConfirmTestEmail(false);
     setErrorMsg(null);
     setSuccessMsg(null);
     setIsSendingTestEmail(true);
@@ -858,6 +863,29 @@ export const EmailTemplatesView: React.FC<EmailTemplatesViewProps> = ({
                       >
                         Send Test Email
                       </Button>
+                      {confirmTestEmail && (
+                        <div className="w-full flex flex-wrap items-center gap-2 text-xs text-amber-700 dark:text-amber-400">
+                          <span>Send this test email to {testEmailRecipient.trim()}?</span>
+                          <Button
+                            type="button"
+                            variant="primary"
+                            size="sm"
+                            loading={isSendingTestEmail}
+                            onClick={() => void handleSendTestEmail()}
+                          >
+                            Confirm Send
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            disabled={isSendingTestEmail}
+                            onClick={() => setConfirmTestEmail(false)}
+                          >
+                            Cancel
+                          </Button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
